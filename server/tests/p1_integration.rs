@@ -261,7 +261,7 @@ fn test_lsp_protocol_end_to_end_yii3_setup_completion_and_definition() {
     );
 
     // 4. Send `textDocument/completion` inside `$urlGenerator->generate('blog/index')`
-    // Line 12 (0-based): `        return $urlGenerator->generate('blog/index');`
+    // Line 16 (0-based): `        return $urlGenerator->generate('blog/index');`
     // Cursor at column 45 (right after `'blog/`)
     send_lsp_message(
         &mut stdin,
@@ -271,12 +271,17 @@ fn test_lsp_protocol_end_to_end_yii3_setup_completion_and_definition() {
             "method": "textDocument/completion",
             "params": {
                 "textDocument": { "uri": controller_uri },
-                "position": { "line": 12, "character": 45 }
+                "position": { "line": 16, "character": 45 }
             }
         }),
     );
 
-    let comp_resp = read_lsp_message(&mut stdout);
+    let comp_resp = loop {
+        let msg = read_lsp_message(&mut stdout);
+        if msg.get("id").and_then(|v| v.as_i64()) == Some(2) {
+            break msg;
+        }
+    };
     assert_eq!(comp_resp["id"], 2);
     let items = comp_resp["result"].as_array().expect("completion array");
     let labels: Vec<&str> = items.iter().filter_map(|i| i["label"].as_str()).collect();
@@ -293,12 +298,17 @@ fn test_lsp_protocol_end_to_end_yii3_setup_completion_and_definition() {
             "method": "textDocument/definition",
             "params": {
                 "textDocument": { "uri": controller_uri },
-                "position": { "line": 12, "character": 45 }
+                "position": { "line": 16, "character": 45 }
             }
         }),
     );
 
-    let def_resp = read_lsp_message(&mut stdout);
+    let def_resp = loop {
+        let msg = read_lsp_message(&mut stdout);
+        if msg.get("id").and_then(|v| v.as_i64()) == Some(3) {
+            break msg;
+        }
+    };
     assert_eq!(def_resp["id"], 3);
     assert_eq!(def_resp["result"]["uri"], json!(routes_uri.as_str()));
     assert_eq!(def_resp["result"]["range"]["start"]["line"], json!(18));

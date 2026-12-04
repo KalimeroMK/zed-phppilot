@@ -1,15 +1,135 @@
-use crate::framework::detect::detect_php_framework;
-use crate::framework::yii3::detect_yii3_url_generator_call;
+use crate::framework::detect::{PhpFramework, detect_php_framework};
+use crate::framework::yii_common::{
+    TranslationCursor, detect_member_access_at_cursor, detect_translation_call_at_cursor,
+    expand_alias_string, find_all_yii_t_calls, string_literal_at_cursor,
+};
+use crate::framework::yii2::{
+    detect_yii2_app_component_at_cursor, detect_yii2_render_call_at_cursor,
+    detect_yii2_url_route_at_cursor, find_all_yii2_render_calls, list_yii2_controller_views,
+    resolve_yii2_view_candidates,
+};
+use crate::framework::yii3::{
+    TextRange, detect_identifier_at_cursor, detect_yii3_url_generator_call,
+    detect_yii3_view_render_at_cursor, extract_with_view_path, find_all_yii3_url_generator_calls,
+    list_yii3_views, resolve_yii3_view_candidates,
+};
 use crate::index::ProjectIndex;
 use crate::setup::{
     SetupOptions, needs_setup_prompt, record_declined_setup, resolve_user_settings_path, run_setup,
 };
-use std::path::PathBuf;
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
+
+fn to_lsp_range(r: &TextRange) -> Range {
+    Range {
+        start: Position {
+            line: r.start_line,
+            character: r.start_character,
+        },
+        end: Position {
+            line: r.end_line,
+            character: r.end_character,
+        },
+    }
+}
+
+pub fn compute_document_diagnostics(
+    index: &mut ProjectIndex,
+    file_path: &Path,
+    doc_text: &str,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+
+    // 1. Missing Yii2 / Yii3 controller views (`$this->render('missing')`)
+    for (view_name, range) in find_all_yii2_render_calls(doc_text) {
+        let candidates = if index.framework == Some(PhpFramework::Yii3) {
+            let aliases = index.yii_aliases();
+            let with_vp = extract_with_view_path(doc_text);
+            resolve_yii3_view_candidates(
+                &view_name,
+                false,
+                with_vp.as_deref(),
+                file_path,
+                &index.root,
+                &aliases,
+            )
+        } else {
+            resolve_yii2_view_candidates(&view_name, file_path, &index.root)
+        };
+
+        if !candidates.is_empty() && !candidates.iter().any(|p| p.is_file()) {
+            let preferred_target = &candidates[0];
+            let display_rel = preferred_target
+                .strip_prefix(&index.root)
+                .unwrap_or(preferred_target)
+                .display();
+            diagnostics.push(Diagnostic {
+                range: to_lsp_range(&range),
+                severity: Some(DiagnosticSeverity::WARNING),
+                code: Some(NumberOrString::String("phppilot.missing_view".to_string())),
+                source: Some("phppilot".to_string()),
+                message: format!("View file '{display_rel}' does not exist"),
+                data: Some(json!({
+                    "kind": "create_view",
+                    "target_path": preferred_target.to_string_lossy(),
+                    "display_rel": display_rel.to_string(),
+                })),
+                ..Default::default()
+            });
+        }
+    }
+
+    // 2. Missing Yii2 translations (`Yii::t('category', 'missing_key')`)
+    let translations = index.yii_translations();
+    if !translations.is_empty() {
+        for (cat, msg, range) in find_all_yii_t_calls(doc_text) {
+            let category_exists = translations.iter().any(|t| t.category == cat);
+            let key_exists = translations
+                .iter()
+                .any(|t| t.category == cat && t.key == msg);
+            if category_exists && !key_exists {
+                diagnostics.push(Diagnostic {
+                    range: to_lsp_range(&range),
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    code: Some(NumberOrString::String(
+                        "phppilot.missing_translation".to_string(),
+                    )),
+                    source: Some("phppilot".to_string()),
+                    message: format!("Translation key '{msg}' not found in category '{cat}'"),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // 3. Missing Yii3 routes (`$urlGenerator->generate('missing_route')`)
+    if index.framework == Some(PhpFramework::Yii3) {
+        let routes = index.yii3_routes();
+        if !routes.is_empty() {
+            for (route_name, range) in find_all_yii3_url_generator_calls(doc_text) {
+                if !routes.iter().any(|r| r.name == route_name) {
+                    diagnostics.push(Diagnostic {
+                        range: to_lsp_range(&range),
+                        severity: Some(DiagnosticSeverity::WARNING),
+                        code: Some(NumberOrString::String("phppilot.missing_route".to_string())),
+                        source: Some("phppilot".to_string()),
+                        message: format!("Route '{route_name}' is not defined"),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    diagnostics
+}
 
 pub struct PhpPilotLsp {
     client: Client,
@@ -40,6 +160,17 @@ impl PhpPilotLsp {
             };
 
         (home_dir, user_settings_path)
+    }
+
+    async fn publish_diagnostics_for_uri(&self, uri: Url, path: &Path, text: &str) {
+        let diags = {
+            let mut guard = self.state.write().await;
+            match guard.as_mut() {
+                Some(index) => compute_document_diagnostics(index, path, text),
+                None => Vec::new(),
+            }
+        };
+        self.client.publish_diagnostics(uri, diags, None).await;
     }
 }
 
@@ -75,10 +206,14 @@ impl LanguageServer for PhpPilotLsp {
                         "\"".to_string(),
                         "/".to_string(),
                         ".".to_string(),
+                        "@".to_string(),
+                        ">".to_string(),
                     ]),
                     ..Default::default()
                 }),
                 definition_provider: Some(OneOf::Left(true)),
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
+                code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -184,22 +319,32 @@ impl LanguageServer for PhpPilotLsp {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        if let Ok(path) = params.text_document.uri.to_file_path() {
-            let mut guard = self.state.write().await;
-            if let Some(index) = guard.as_mut() {
-                index.update_open_buffer(path, params.text_document.text);
+        let uri = params.text_document.uri;
+        let text = params.text_document.text;
+        if let Ok(path) = uri.to_file_path() {
+            {
+                let mut guard = self.state.write().await;
+                if let Some(index) = guard.as_mut() {
+                    index.update_open_buffer(path.clone(), text.clone());
+                }
             }
+            self.publish_diagnostics_for_uri(uri, &path, &text).await;
         }
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        if let Ok(path) = params.text_document.uri.to_file_path()
+        let uri = params.text_document.uri;
+        if let Ok(path) = uri.to_file_path()
             && let Some(change) = params.content_changes.into_iter().last()
         {
-            let mut guard = self.state.write().await;
-            if let Some(index) = guard.as_mut() {
-                index.update_open_buffer(path, change.text);
+            let text = change.text;
+            {
+                let mut guard = self.state.write().await;
+                if let Some(index) = guard.as_mut() {
+                    index.update_open_buffer(path.clone(), text.clone());
+                }
             }
+            self.publish_diagnostics_for_uri(uri, &path, &text).await;
         }
     }
 
@@ -227,60 +372,326 @@ impl LanguageServer for PhpPilotLsp {
         let Some(index) = guard.as_mut() else {
             return Ok(None);
         };
-
         let Some(doc_text) = index.get_document_text(&file_path) else {
             return Ok(None);
         };
 
-        let Some(cursor_call) = detect_yii3_url_generator_call(&doc_text, pos.line, pos.character)
-        else {
-            return Ok(None);
-        };
+        // 1. Yii alias completion (`'@app/...'`)
+        if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
+            && str_lit.value.starts_with('@')
+        {
+            let aliases = index.yii_aliases();
+            let edit_range = to_lsp_range(&str_lit.content_range);
+            let mut items = Vec::new();
 
-        let routes = index.yii3_routes();
-        let edit_range = Range {
-            start: Position {
-                line: cursor_call.arg_content_range.start_line,
-                character: cursor_call.arg_content_range.start_character,
-            },
-            end: Position {
-                line: cursor_call.arg_content_range.end_line,
-                character: cursor_call.arg_content_range.end_character,
-            },
-        };
-
-        let mut items = Vec::new();
-        for route in routes {
-            if !cursor_call.prefix.is_empty() && !route.name.starts_with(&cursor_call.prefix) {
-                continue;
+            if let Some((alias_prefix, rel_prefix)) = str_lit.prefix.split_once('/') {
+                if let Some(entry) = aliases.get(alias_prefix) {
+                    let parent_rel = match rel_prefix.rfind('/') {
+                        Some(idx) => &rel_prefix[..idx],
+                        None => "",
+                    };
+                    let search_dir = if parent_rel.is_empty() {
+                        entry.resolved_path.clone()
+                    } else {
+                        entry.resolved_path.join(parent_rel)
+                    };
+                    if let Ok(read_dir) = fs::read_dir(&search_dir) {
+                        for dir_entry in read_dir.flatten() {
+                            if let Some(name) = dir_entry.file_name().to_str() {
+                                if name.starts_with('.') {
+                                    continue;
+                                }
+                                let candidate = if parent_rel.is_empty() {
+                                    format!("{alias_prefix}/{name}")
+                                } else {
+                                    format!("{alias_prefix}/{parent_rel}/{name}")
+                                };
+                                if candidate.starts_with(&str_lit.prefix) {
+                                    items.push(CompletionItem {
+                                        label: candidate.clone(),
+                                        kind: Some(CompletionItemKind::FILE),
+                                        detail: Some(dir_entry.path().display().to_string()),
+                                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                            range: edit_range,
+                                            new_text: candidate,
+                                        })),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (alias, entry) in aliases {
+                    if alias.starts_with(&str_lit.prefix) {
+                        items.push(CompletionItem {
+                            label: alias.clone(),
+                            kind: Some(CompletionItemKind::FOLDER),
+                            detail: Some(entry.resolved_path.display().to_string()),
+                            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                range: edit_range,
+                                new_text: alias,
+                            })),
+                            ..Default::default()
+                        });
+                    }
+                }
             }
-            let methods_label = route.methods.join("|");
-            let detail = format!("[{methods_label}] {}", route.pattern);
-            let doc_str = match &route.action {
-                Some(action) => format!(
-                    "Handler: `{action}`\nDefined in: `{}`",
-                    route.file_path.display()
-                ),
-                None => format!("Defined in: `{}`", route.file_path.display()),
-            };
-
-            items.push(CompletionItem {
-                label: route.name.clone(),
-                kind: Some(CompletionItemKind::VALUE),
-                detail: Some(detail),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: doc_str,
-                })),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                    range: edit_range,
-                    new_text: route.name,
-                })),
-                ..Default::default()
-            });
+            return Ok(Some(CompletionResponse::Array(items)));
         }
 
-        Ok(Some(CompletionResponse::Array(items)))
+        // 2. Yii3 `$urlGenerator->generate('...')` route completion
+        if let Some(cursor_call) =
+            detect_yii3_url_generator_call(&doc_text, pos.line, pos.character)
+        {
+            let routes = index.yii3_routes();
+            let edit_range = to_lsp_range(&cursor_call.arg_content_range);
+            let mut items = Vec::new();
+            for route in routes {
+                if !cursor_call.prefix.is_empty() && !route.name.starts_with(&cursor_call.prefix) {
+                    continue;
+                }
+                let methods_label = route.methods.join("|");
+                let detail = format!("[{methods_label}] {}", route.pattern);
+                let doc_str = match &route.action {
+                    Some(action) => format!(
+                        "Handler: `{action}`\nDefined in: `{}`",
+                        route.file_path.display()
+                    ),
+                    None => format!("Defined in: `{}`", route.file_path.display()),
+                };
+
+                items.push(CompletionItem {
+                    label: route.name.clone(),
+                    kind: Some(CompletionItemKind::VALUE),
+                    detail: Some(detail),
+                    documentation: Some(Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: doc_str,
+                    })),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range: edit_range,
+                        new_text: route.name,
+                    })),
+                    ..Default::default()
+                });
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // 3. Translations (`Yii::t` & `$translator->translate`)
+        if let Some(trans_cursor) =
+            detect_translation_call_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let entries = index.yii_translations();
+            let mut items = Vec::new();
+            match trans_cursor {
+                TranslationCursor::Yii2Category { prefix, range, .. } => {
+                    let edit_range = to_lsp_range(&range);
+                    let categories: BTreeSet<String> =
+                        entries.into_iter().map(|e| e.category).collect();
+                    for cat in categories {
+                        if cat.starts_with(&prefix) {
+                            items.push(CompletionItem {
+                                label: cat.clone(),
+                                kind: Some(CompletionItemKind::MODULE),
+                                detail: Some("Translation category".to_string()),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: cat,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                TranslationCursor::Yii2Message {
+                    category,
+                    prefix,
+                    range,
+                    ..
+                } => {
+                    let edit_range = to_lsp_range(&range);
+                    let mut seen = BTreeSet::new();
+                    for entry in entries {
+                        if entry.category == category
+                            && entry.key.starts_with(&prefix)
+                            && seen.insert(entry.key.clone())
+                        {
+                            items.push(CompletionItem {
+                                label: entry.key.clone(),
+                                kind: Some(CompletionItemKind::TEXT),
+                                detail: Some(format!("[{}] {}", entry.language, entry.value)),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: entry.key,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                TranslationCursor::Yii3Translate {
+                    category,
+                    prefix,
+                    range,
+                    ..
+                } => {
+                    let edit_range = to_lsp_range(&range);
+                    let mut seen = BTreeSet::new();
+                    for entry in entries {
+                        let cat_ok = category.as_ref().is_none_or(|c| &entry.category == c);
+                        if cat_ok
+                            && entry.key.starts_with(&prefix)
+                            && seen.insert(entry.key.clone())
+                        {
+                            items.push(CompletionItem {
+                                label: entry.key.clone(),
+                                kind: Some(CompletionItemKind::TEXT),
+                                detail: Some(format!(
+                                    "[{}:{}] {}",
+                                    entry.category, entry.language, entry.value
+                                )),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: entry.key,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // 4. Yii2 `Url::to(['site/index'])` / `Url::toRoute` / `redirect`
+        if let Some(url_lit) = detect_yii2_url_route_at_cursor(&doc_text, pos.line, pos.character) {
+            let actions = index.yii2_controller_actions();
+            let edit_range = to_lsp_range(&url_lit.content_range);
+            let clean_prefix = url_lit.prefix.trim_start_matches('/');
+            let mut items = Vec::new();
+            for act in actions {
+                if act.route.starts_with(clean_prefix) {
+                    items.push(CompletionItem {
+                        label: act.route.clone(),
+                        kind: Some(CompletionItemKind::FUNCTION),
+                        detail: Some(format!("{}::{}", act.controller_class, act.action_method)),
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                            range: edit_range,
+                            new_text: act.route,
+                        })),
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // 5. Yii2 / Yii3 View completion (`$this->render('...')` or `$this->viewRenderer->render('...')`)
+        if index.framework == Some(PhpFramework::Yii3)
+            && let Some(vcursor) =
+                detect_yii3_view_render_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let aliases = index.yii_aliases();
+            let with_vp = extract_with_view_path(&doc_text);
+            let views = list_yii3_views(&file_path, &index.root, with_vp.as_deref(), &aliases);
+            let edit_range = to_lsp_range(&vcursor.content_range);
+            let mut items = Vec::new();
+            for (vname, vpath) in views {
+                if vname.starts_with(&vcursor.prefix) {
+                    items.push(CompletionItem {
+                        label: vname.clone(),
+                        kind: Some(CompletionItemKind::FILE),
+                        detail: Some(vpath.display().to_string()),
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                            range: edit_range,
+                            new_text: vname,
+                        })),
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        if let Some(render_lit) =
+            detect_yii2_render_call_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let views = list_yii2_controller_views(&file_path, &index.root);
+            let edit_range = to_lsp_range(&render_lit.content_range);
+            let mut items = Vec::new();
+            for (vname, vpath) in views {
+                if vname.starts_with(&render_lit.prefix) {
+                    items.push(CompletionItem {
+                        label: vname.clone(),
+                        kind: Some(CompletionItemKind::FILE),
+                        detail: Some(vpath.display().to_string()),
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                            range: edit_range,
+                            new_text: vname,
+                        })),
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // 6. Yii2 `Yii::$app->componentId` completion
+        if let Some(comp_prefix) =
+            detect_yii2_app_component_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let components = index.yii2_components();
+            let mut items = Vec::new();
+            for (id, entry) in components {
+                if id.starts_with(&comp_prefix) {
+                    items.push(CompletionItem {
+                        label: id,
+                        kind: Some(CompletionItemKind::PROPERTY),
+                        detail: Some(entry.class_name),
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        // 7. Yii2 & Yii3 ActiveRecord `$model->column` / `$model->relation` completion
+        let models = index.active_record_models();
+        if !models.is_empty()
+            && let Some(access) =
+                detect_member_access_at_cursor(&doc_text, pos.line, pos.character, &models)
+            && let Some(class_name) = access.inferred_class
+            && let Some(model) = models.get(&class_name)
+        {
+            let mut items = Vec::new();
+            for col in &model.columns {
+                if col.name.starts_with(&access.prefix) {
+                    let null_tag = if col.nullable { ", nullable" } else { "" };
+                    items.push(CompletionItem {
+                        label: col.name.clone(),
+                        kind: Some(CompletionItemKind::FIELD),
+                        detail: Some(format!("{} ({}{null_tag})", col.col_type, model.table_name)),
+                        ..Default::default()
+                    });
+                }
+            }
+            for rel in &model.relations {
+                if rel.name.starts_with(&access.prefix) {
+                    items.push(CompletionItem {
+                        label: rel.name.clone(),
+                        kind: Some(CompletionItemKind::REFERENCE),
+                        detail: Some(format!("{}: {}", rel.kind, rel.target_class)),
+                        ..Default::default()
+                    });
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+
+        Ok(None)
     }
 
     async fn goto_definition(
@@ -301,44 +712,449 @@ impl LanguageServer for PhpPilotLsp {
         let Some(index) = guard.as_mut() else {
             return Ok(None);
         };
-
         let Some(doc_text) = index.get_document_text(&file_path) else {
             return Ok(None);
         };
 
-        let Some(cursor_call) = detect_yii3_url_generator_call(&doc_text, pos.line, pos.character)
+        // 1. Yii alias go-to-definition (`'@app/...'` or `Yii::getAlias('@app/...')`)
+        if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
+            && str_lit.value.starts_with('@')
+        {
+            let aliases = index.yii_aliases();
+            if let Some(resolved) = expand_alias_string(&str_lit.value, &aliases) {
+                if resolved.is_file()
+                    && let Ok(uri) = Url::from_file_path(&resolved)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: Range::default(),
+                    })));
+                }
+                let prefix = str_lit
+                    .value
+                    .split('/')
+                    .next()
+                    .unwrap_or(str_lit.value.as_str());
+                if let Some(entry) = aliases.get(prefix)
+                    && let (Some(cfg), Some(range)) = (&entry.config_file, &entry.range)
+                    && let Ok(uri) = Url::from_file_path(cfg)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: to_lsp_range(range),
+                    })));
+                }
+            }
+        }
+
+        // 2. Yii3 `$urlGenerator->generate('route')`
+        if let Some(cursor_call) =
+            detect_yii3_url_generator_call(&doc_text, pos.line, pos.character)
+        {
+            let routes = index.yii3_routes();
+            let mut locations = Vec::new();
+            for route in routes {
+                if route.name == cursor_call.route_name
+                    && let Ok(uri) = Url::from_file_path(&route.file_path)
+                {
+                    locations.push(Location {
+                        uri,
+                        range: to_lsp_range(&route.range),
+                    });
+                }
+            }
+            if !locations.is_empty() {
+                return Ok(Some(if locations.len() == 1 {
+                    GotoDefinitionResponse::Scalar(locations.into_iter().next().unwrap())
+                } else {
+                    GotoDefinitionResponse::Array(locations)
+                }));
+            }
+        }
+
+        // 3. Translations (`Yii::t` & `$translator->translate`)
+        if let Some(trans_cursor) =
+            detect_translation_call_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let entries = index.yii_translations();
+            let mut locations = Vec::new();
+            match trans_cursor {
+                TranslationCursor::Yii2Category { category, .. } => {
+                    for e in entries {
+                        if e.category == category
+                            && let Ok(uri) = Url::from_file_path(&e.file_path)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: Range::default(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                TranslationCursor::Yii2Message {
+                    category, message, ..
+                } => {
+                    for e in entries {
+                        if e.category == category
+                            && e.key == message
+                            && let Ok(uri) = Url::from_file_path(&e.file_path)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: to_lsp_range(&e.range),
+                            });
+                        }
+                    }
+                }
+                TranslationCursor::Yii3Translate {
+                    category, message, ..
+                } => {
+                    for e in entries {
+                        let cat_ok = category.as_ref().is_none_or(|c| &e.category == c);
+                        if cat_ok
+                            && e.key == message
+                            && let Ok(uri) = Url::from_file_path(&e.file_path)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: to_lsp_range(&e.range),
+                            });
+                        }
+                    }
+                }
+            }
+            if !locations.is_empty() {
+                return Ok(Some(if locations.len() == 1 {
+                    GotoDefinitionResponse::Scalar(locations.into_iter().next().unwrap())
+                } else {
+                    GotoDefinitionResponse::Array(locations)
+                }));
+            }
+        }
+
+        // 4. Yii2 `Url::to(['site/index'])` / `Url::toRoute` / `redirect`
+        if let Some(url_lit) = detect_yii2_url_route_at_cursor(&doc_text, pos.line, pos.character) {
+            let cleaned = url_lit.value.trim_matches('/');
+            let normalized = if !cleaned.contains('/') && !cleaned.is_empty() {
+                format!("{cleaned}/index")
+            } else {
+                cleaned.to_string()
+            };
+            let actions = index.yii2_controller_actions();
+            for act in actions {
+                if (act.route == normalized || act.route.ends_with(&format!("/{normalized}")))
+                    && let Ok(uri) = Url::from_file_path(&act.file_path)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: to_lsp_range(&act.range),
+                    })));
+                }
+            }
+        }
+
+        // 5. Yii3 `$this->viewRenderer->render(...)` (including `__DIR__ . '/template'` and `withViewPath`)
+        if let Some(vcursor) = detect_yii3_view_render_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            let aliases = index.yii_aliases();
+            let with_vp = extract_with_view_path(&doc_text);
+            let candidates = resolve_yii3_view_candidates(
+                &vcursor.view_name,
+                vcursor.is_dir_relative,
+                with_vp.as_deref(),
+                &file_path,
+                &index.root,
+                &aliases,
+            );
+            for cand in candidates {
+                if cand.is_file()
+                    && let Ok(uri) = Url::from_file_path(&cand)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: Range::default(),
+                    })));
+                }
+            }
+        }
+
+        // 6. Yii2 `$this->render('view')`, `renderPartial`, `renderAjax`
+        if let Some(render_lit) =
+            detect_yii2_render_call_at_cursor(&doc_text, pos.line, pos.character)
+        {
+            for cand in resolve_yii2_view_candidates(&render_lit.value, &file_path, &index.root) {
+                if cand.is_file()
+                    && let Ok(uri) = Url::from_file_path(&cand)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: Range::default(),
+                    })));
+                }
+            }
+        }
+
+        // 7. Yii2 `Yii::$app->componentId`
+        if let Some(comp_id) =
+            detect_yii2_app_component_at_cursor(&doc_text, pos.line, pos.character)
+            && !comp_id.is_empty()
+        {
+            let comps = index.yii2_components();
+            if let Some(entry) = comps.get(&comp_id)
+                && let (Some(cfg), Some(range)) = (&entry.config_file, &entry.range)
+                && let Ok(uri) = Url::from_file_path(cfg)
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                    uri,
+                    range: to_lsp_range(range),
+                })));
+            }
+        }
+
+        // 8. Yii3 DI Interface -> DI config array entry (`config/common/di/*.php`, `src/Modules/*/Config/di.php`)
+        if let Some(ident) = detect_identifier_at_cursor(&doc_text, pos.line, pos.character) {
+            let bindings = index.yii3_di_bindings();
+            let mut locations = Vec::new();
+            for b in bindings {
+                if (b.interface_short == ident || b.interface_fqn == ident)
+                    && let Ok(uri) = Url::from_file_path(&b.config_file)
+                {
+                    locations.push(Location {
+                        uri,
+                        range: to_lsp_range(&b.range),
+                    });
+                }
+            }
+            if !locations.is_empty() {
+                return Ok(Some(if locations.len() == 1 {
+                    GotoDefinitionResponse::Scalar(locations.into_iter().next().unwrap())
+                } else {
+                    GotoDefinitionResponse::Array(locations)
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        let pos = params.text_document_position_params.position;
+        let Ok(file_path) = params
+            .text_document_position_params
+            .text_document
+            .uri
+            .to_file_path()
         else {
             return Ok(None);
         };
 
-        let routes = index.yii3_routes();
-        let mut locations = Vec::new();
-        for route in routes {
-            if route.name == cursor_call.route_name
-                && let Ok(uri) = Url::from_file_path(&route.file_path)
-            {
-                locations.push(Location {
-                    uri,
-                    range: Range {
-                        start: Position {
-                            line: route.range.start_line,
-                            character: route.range.start_character,
-                        },
-                        end: Position {
-                            line: route.range.end_line,
-                            character: route.range.end_character,
-                        },
-                    },
-                });
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+
+        // 1. Yii alias hover (`'@app/...'`)
+        if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
+            && str_lit.value.starts_with('@')
+        {
+            let aliases = index.yii_aliases();
+            if let Some(resolved) = expand_alias_string(&str_lit.value, &aliases) {
+                let status = if resolved.exists() {
+                    "exists"
+                } else {
+                    "not found on disk"
+                };
+                let md = format!(
+                    "**Yii Alias** `{}`\n\nResolved path: `{}` ({status})",
+                    str_lit.value,
+                    resolved.display()
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: md,
+                    }),
+                    range: Some(to_lsp_range(&str_lit.full_node_range)),
+                }));
             }
         }
 
-        match locations.len() {
-            0 => Ok(None),
-            1 => Ok(Some(GotoDefinitionResponse::Scalar(
-                locations.into_iter().next().unwrap(),
-            ))),
-            _ => Ok(Some(GotoDefinitionResponse::Array(locations))),
+        // 2. Yii2 `Yii::$app->componentId` hover
+        if let Some(comp_id) =
+            detect_yii2_app_component_at_cursor(&doc_text, pos.line, pos.character)
+            && !comp_id.is_empty()
+        {
+            let comps = index.yii2_components();
+            if let Some(entry) = comps.get(&comp_id) {
+                let source_info = match &entry.config_file {
+                    Some(cfg) => format!("Configured in `{}`", cfg.display()),
+                    None => "Core Yii2 application component".to_string(),
+                };
+                let md = format!(
+                    "**Yii::$app->{}**\n\nClass: `{}`\n\n{}",
+                    entry.id, entry.class_name, source_info
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: md,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // 3. ActiveRecord `$model->column` / `$model->relation` hover (Yii2 & Yii3)
+        let models = index.active_record_models();
+        if !models.is_empty()
+            && let Some(access) =
+                detect_member_access_at_cursor(&doc_text, pos.line, pos.character, &models)
+            && !access.property_name.is_empty()
+            && let Some(class_name) = access.inferred_class
+            && let Some(model) = models.get(&class_name)
+        {
+            if let Some(col) = model
+                .columns
+                .iter()
+                .find(|c| c.name == access.property_name)
+            {
+                let null_str = if col.nullable { "nullable" } else { "not null" };
+                let md = format!(
+                    "**{}::${}** — `{}` ({null_str})\n\nTable: `{}`\nSource: `{}:{}`",
+                    model.class_name,
+                    col.name,
+                    col.col_type,
+                    model.table_name,
+                    col.source_file.display(),
+                    col.line + 1
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: md,
+                    }),
+                    range: None,
+                }));
+            }
+            if let Some(rel) = model
+                .relations
+                .iter()
+                .find(|r| r.name == access.property_name)
+            {
+                let md = format!(
+                    "**{}::${}** — `{}` relation to `{}`",
+                    model.class_name, rel.name, rel.kind, rel.target_class
+                );
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: md,
+                    }),
+                    range: None,
+                }));
+            }
+        }
+
+        // 4. Yii3 DI Interface hover
+        if let Some(ident) = detect_identifier_at_cursor(&doc_text, pos.line, pos.character) {
+            let bindings = index.yii3_di_bindings();
+            for b in bindings {
+                if b.interface_short == ident || b.interface_fqn == ident {
+                    let md = format!(
+                        "**Yii3 DI Binding** `{}`\n\nBound to: `{}`\nDefined in: `{}:{}`",
+                        b.interface_fqn,
+                        b.target_summary,
+                        b.config_file.display(),
+                        b.range.start_line + 1
+                    );
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: md,
+                        }),
+                        range: None,
+                    }));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let Ok(file_path) = params.text_document.uri.to_file_path() else {
+            return Ok(None);
+        };
+
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+
+        let diags = compute_document_diagnostics(index, &file_path, &doc_text);
+        let req_line = params.range.start.line;
+        let mut actions = Vec::new();
+
+        for diag in diags {
+            if diag.range.start.line <= req_line
+                && req_line <= diag.range.end.line
+                && let Some(data) = &diag.data
+                && data.get("kind").and_then(|v| v.as_str()) == Some("create_view")
+                && let Some(target_path_str) = data.get("target_path").and_then(|v| v.as_str())
+                && let Ok(target_uri) = Url::from_file_path(target_path_str)
+            {
+                let display_rel = data
+                    .get("display_rel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(target_path_str);
+
+                let create_op = DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
+                    uri: target_uri.clone(),
+                    options: Some(CreateFileOptions {
+                        overwrite: Some(false),
+                        ignore_if_exists: Some(true),
+                    }),
+                    annotation_id: None,
+                }));
+                let stub_edit = DocumentChangeOperation::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: target_uri,
+                        version: None,
+                    },
+                    edits: vec![OneOf::Left(TextEdit {
+                        range: Range::default(),
+                        new_text: "<?php\n\ndeclare(strict_types=1);\n".to_string(),
+                    })],
+                });
+
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: format!("Create view '{display_rel}'"),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diag]),
+                    edit: Some(WorkspaceEdit {
+                        changes: None,
+                        document_changes: Some(DocumentChanges::Operations(vec![
+                            create_op, stub_edit,
+                        ])),
+                        change_annotations: None,
+                    }),
+                    is_preferred: Some(true),
+                    ..Default::default()
+                }));
+            }
+        }
+
+        if actions.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(actions))
         }
     }
 }
