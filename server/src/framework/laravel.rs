@@ -1,0 +1,715 @@
+use crate::framework::symfony::{SymfonyConsoleCommand, SymfonyRoute};
+use crate::framework::yii_common::{
+    ActiveRecordModelInfo, ColumnInfo, RelationInfo, kebab_from_studly, parse_php_tree,
+    should_skip_dir, unquote_string,
+};
+use crate::framework::yii3::TextRange;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tree_sitter::Node;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigEntry {
+    pub key: String,
+    pub value: String,
+    pub file_path: PathBuf,
+    pub line: u32,
+}
+
+// ── 1. Static Laravel Routes (`routes/*.php`, `app/Modules/**/Routes/*.php`) ─
+
+pub fn index_laravel_routes(project_root: &Path) -> Vec<SymfonyRoute> {
+    let mut routes = Vec::new();
+    let mut route_files = Vec::new();
+
+    for std_name in ["web.php", "api.php", "console.php", "channels.php"] {
+        let p = project_root.join("routes").join(std_name);
+        if p.is_file() {
+            route_files.push(p);
+        }
+    }
+
+    for entry in WalkDir::new(project_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !should_skip_dir(e.file_name().to_str().unwrap_or(""))
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("php")
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|d| d.eq_ignore_ascii_case("routes"))
+            && !route_files.contains(&path.to_path_buf())
+        {
+            route_files.push(path.to_path_buf());
+        }
+    }
+
+    for rf in route_files {
+        if let Ok(source) = fs::read_to_string(&rf) {
+            parse_laravel_routes_in_file(&source, &rf, &mut routes);
+        }
+    }
+
+    routes
+}
+
+fn parse_laravel_routes_in_file(source: &str, file_path: &Path, out: &mut Vec<SymfonyRoute>) {
+    let lines: Vec<&str> = source.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        for verb in ["get", "post", "put", "patch", "delete", "options", "any"] {
+            let needle = format!("Route::{verb}(");
+            if let Some(pos) = line.find(&needle) {
+                let after = &line[(pos + needle.len())..];
+                if let Some((uri, _)) = first_quoted_str(after) {
+                    let window_end = (idx + 3).min(lines.len());
+                    let window = lines[idx..window_end].join(" ");
+                    let name = extract_chained_name(&window).unwrap_or_default();
+                    let action = extract_laravel_action(&window).unwrap_or_default();
+                    let formatted_uri = if uri.starts_with('/') {
+                        uri
+                    } else {
+                        format!("/{uri}")
+                    };
+                    out.push(SymfonyRoute {
+                        name,
+                        path: formatted_uri,
+                        methods: vec![verb.to_ascii_uppercase()],
+                        controller_action: action,
+                        file_path: file_path.to_path_buf(),
+                        range: TextRange {
+                            start_line: idx as u32,
+                            start_character: pos as u32,
+                            end_line: idx as u32,
+                            end_character: line.len() as u32,
+                        },
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn first_quoted_str(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        let q = bytes[i];
+        if q == b'\'' || q == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == q {
+                    return Some((s[(i + 1)..j].to_string(), j + 1));
+                }
+                j += 1;
+            }
+        }
+    }
+    None
+}
+
+fn extract_chained_name(window: &str) -> Option<String> {
+    let pos = window.find("->name(")?;
+    first_quoted_str(&window[(pos + 7)..]).map(|(s, _)| s)
+}
+
+fn extract_laravel_action(window: &str) -> Option<String> {
+    if let Some(class_pos) = window.find("::class") {
+        let before = &window[..class_pos];
+        let ctrl: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\\')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let ctrl_short = ctrl.rsplit('\\').next().unwrap_or(&ctrl);
+        let after = &window[(class_pos + 7)..];
+        if let Some((method, _)) = first_quoted_str(after) {
+            return Some(format!("{ctrl_short}::{method}"));
+        }
+        return Some(ctrl_short.to_string());
+    }
+    None
+}
+
+// ── 2. Static Laravel & Doctrine Migrations → Schema ─────────────────────────
+
+pub fn index_all_migration_tables(project_root: &Path) -> HashMap<String, Vec<ColumnInfo>> {
+    let mut tables = crate::framework::yii_common::index_migration_tables(project_root);
+
+    for entry in WalkDir::new(project_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !should_skip_dir(e.file_name().to_str().unwrap_or(""))
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("php") {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        if source.contains("Schema::create") || source.contains("Schema::table") {
+            parse_laravel_schema_blocks(&source, path, &mut tables);
+        }
+        if source.contains("CREATE TABLE") {
+            parse_doctrine_sql_create_table(&source, path, &mut tables);
+        }
+    }
+
+    tables
+}
+
+fn parse_laravel_schema_blocks(
+    source: &str,
+    file_path: &Path,
+    tables: &mut HashMap<String, Vec<ColumnInfo>>,
+) {
+    for (idx, line) in source.lines().enumerate() {
+        for op in ["Schema::create(", "Schema::table("] {
+            if let Some(pos) = line.find(op) {
+                let after = &line[(pos + op.len())..];
+                if let Some((table_name, _)) = first_quoted_str(after) {
+                    let cols = tables.entry(table_name).or_default();
+                    // Scan following lines until `});`
+                    for (sub_offset, body_line) in source.lines().skip(idx + 1).enumerate() {
+                        let trimmed = body_line.trim();
+                        if trimmed.starts_with("});") {
+                            break;
+                        }
+                        if let Some(arrow_pos) = trimmed.find("$table->") {
+                            let call_part = &trimmed[(arrow_pos + 8)..];
+                            let Some(paren_pos) = call_part.find('(') else {
+                                continue;
+                            };
+                            let method = call_part[..paren_pos].trim();
+                            let args_part = &call_part[(paren_pos + 1)..];
+                            let line_no = (idx + 1 + sub_offset) as u32;
+
+                            match method {
+                                "id" => push_unique_col(
+                                    cols,
+                                    "id",
+                                    "bigint unsigned",
+                                    false,
+                                    file_path,
+                                    line_no,
+                                ),
+                                "uuid" | "ulid" => {
+                                    let col_name = first_quoted_str(args_part)
+                                        .map(|(s, _)| s)
+                                        .unwrap_or_else(|| method.to_string());
+                                    push_unique_col(
+                                        cols, &col_name, method, false, file_path, line_no,
+                                    );
+                                }
+                                "timestamps" | "timestampsTz" => {
+                                    push_unique_col(
+                                        cols,
+                                        "created_at",
+                                        "timestamp",
+                                        true,
+                                        file_path,
+                                        line_no,
+                                    );
+                                    push_unique_col(
+                                        cols,
+                                        "updated_at",
+                                        "timestamp",
+                                        true,
+                                        file_path,
+                                        line_no,
+                                    );
+                                }
+                                "softDeletes" | "softDeletesTz" => {
+                                    push_unique_col(
+                                        cols,
+                                        "deleted_at",
+                                        "timestamp",
+                                        true,
+                                        file_path,
+                                        line_no,
+                                    );
+                                }
+                                "rememberToken" => {
+                                    push_unique_col(
+                                        cols,
+                                        "remember_token",
+                                        "string(100)",
+                                        true,
+                                        file_path,
+                                        line_no,
+                                    );
+                                }
+                                _ => {
+                                    if let Some((col_name, _)) = first_quoted_str(args_part) {
+                                        let nullable = trimmed.contains("->nullable(");
+                                        push_unique_col(
+                                            cols, &col_name, method, nullable, file_path, line_no,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_doctrine_sql_create_table(
+    source: &str,
+    file_path: &Path,
+    tables: &mut HashMap<String, Vec<ColumnInfo>>,
+) {
+    for (idx, line) in source.lines().enumerate() {
+        if let Some(pos) = line.find("CREATE TABLE ") {
+            let after = &line[(pos + 13)..];
+            let tbl_name: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !tbl_name.is_empty()
+                && let Some(open_p) = after.find('(')
+                && let Some(close_p) = after.rfind(')')
+                && close_p > open_p
+            {
+                let cols_part = &after[(open_p + 1)..close_p];
+                let cols = tables.entry(tbl_name).or_default();
+                for part in cols_part.split(',') {
+                    let tokens: Vec<&str> = part.split_whitespace().collect();
+                    if tokens.len() >= 2 {
+                        let first_upper = tokens[0].to_ascii_uppercase();
+                        if matches!(
+                            first_upper.as_str(),
+                            "PRIMARY" | "UNIQUE" | "INDEX" | "KEY" | "CONSTRAINT" | "FOREIGN"
+                        ) {
+                            continue;
+                        }
+                        let col_name = tokens[0].trim_matches('`');
+                        let col_type = tokens[1].to_ascii_lowercase();
+                        let nullable = !part.to_ascii_uppercase().contains("NOT NULL");
+                        push_unique_col(cols, col_name, &col_type, nullable, file_path, idx as u32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_unique_col(
+    cols: &mut Vec<ColumnInfo>,
+    name: &str,
+    col_type: &str,
+    nullable: bool,
+    file_path: &Path,
+    line: u32,
+) {
+    if !cols.iter().any(|c| c.name == name) {
+        cols.push(ColumnInfo {
+            name: name.to_string(),
+            col_type: col_type.to_string(),
+            nullable,
+            source_file: file_path.to_path_buf(),
+            line,
+        });
+    }
+}
+
+// ── 3. Cross-Framework Models (Yii ActiveRecord, Laravel Eloquent, Doctrine ORM) ─
+
+pub fn index_all_project_models(
+    project_root: &Path,
+    migration_tables: &HashMap<String, Vec<ColumnInfo>>,
+) -> Vec<ActiveRecordModelInfo> {
+    let mut models_map =
+        crate::framework::yii_common::index_active_record_models(project_root, migration_tables);
+
+    for entry in WalkDir::new(project_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !should_skip_dir(e.file_name().to_str().unwrap_or(""))
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("php") {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        let is_eloquent = source.contains("extends Model")
+            || source.contains("extends Authenticatable")
+            || source.contains("Illuminate\\Database\\Eloquent\\Model");
+        let is_doctrine = source.contains("ORM\\Entity")
+            || source.contains("#[Entity")
+            || source.contains("ORM\\Column");
+
+        if (is_eloquent || is_doctrine)
+            && let Some(model) = parse_eloquent_or_doctrine_model(&source, path, migration_tables)
+        {
+            models_map.entry(model.class_name.clone()).or_insert(model);
+        }
+    }
+
+    let mut list: Vec<ActiveRecordModelInfo> = models_map.into_values().collect();
+    list.sort_by(|a, b| a.class_name.cmp(&b.class_name));
+    list
+}
+
+fn parse_eloquent_or_doctrine_model(
+    source: &str,
+    file_path: &Path,
+    migration_tables: &HashMap<String, Vec<ColumnInfo>>,
+) -> Option<ActiveRecordModelInfo> {
+    let tree = parse_php_tree(source)?;
+    let root = tree.root_node();
+
+    let mut namespace = String::new();
+    let mut class_node_opt = None;
+    let mut c = root.walk();
+    for child in root.named_children(&mut c) {
+        if child.kind() == "namespace_definition"
+            && let Some(name_node) = child.child_by_field_name("name")
+        {
+            namespace = source[name_node.byte_range()].trim().to_string();
+        } else if child.kind() == "class_declaration" {
+            class_node_opt = Some(child);
+        }
+    }
+
+    let class_node = class_node_opt?;
+    let class_name = class_node
+        .child_by_field_name("name")
+        .map(|n| source[n.byte_range()].trim().to_string())?;
+    let fqn = if namespace.is_empty() {
+        class_name.clone()
+    } else {
+        format!("{namespace}\\{class_name}")
+    };
+
+    let mut table_name = format!("{}s", kebab_from_studly(&class_name).replace('-', "_"));
+    let mut columns = Vec::new();
+    let mut relations = Vec::new();
+
+    // Check Doctrine `#[ORM\Table(name: '...')]`
+    if let Some(pos) = source.find("Table(")
+        && let Some(name_pos) = source[pos..].find("name")
+        && let Some((tbl, _)) = first_quoted_str(&source[(pos + name_pos + 4)..])
+    {
+        table_name = tbl;
+    }
+
+    // Check Eloquent `protected $table = '...'`
+    for line in source.lines() {
+        if line.contains("$table")
+            && let Some(eq_pos) = line.find('=')
+            && let Some((tbl, _)) = first_quoted_str(&line[(eq_pos + 1)..])
+        {
+            table_name = tbl;
+        }
+    }
+
+    if let Some(body) = class_node.child_by_field_name("body") {
+        let mut bc = body.walk();
+        for member in body.named_children(&mut bc) {
+            if member.kind() == "property_declaration" {
+                let member_text = &source[member.byte_range()];
+                let prop_type = member
+                    .child_by_field_name("type")
+                    .map(|n| source[n.byte_range()].trim().to_string())
+                    .unwrap_or_else(|| "string".to_string());
+                let nullable = prop_type.starts_with('?') || member_text.contains("nullable: true");
+
+                let mut pc = member.walk();
+                for elem in member.named_children(&mut pc) {
+                    if elem.kind() == "property_element"
+                        && let Some(var_node) = elem.child_by_field_name("name")
+                    {
+                        let prop_name = source[var_node.byte_range()]
+                            .trim()
+                            .trim_start_matches('$')
+                            .to_string();
+
+                        // Eloquent `$fillable = ['name', 'email']`
+                        if prop_name == "fillable" {
+                            let mut rem = member_text;
+                            while let Some((col_name, consumed)) = first_quoted_str(rem) {
+                                push_unique_col(
+                                    &mut columns,
+                                    &col_name,
+                                    "string",
+                                    false,
+                                    file_path,
+                                    member.start_position().row as u32,
+                                );
+                                rem = &rem[consumed..];
+                            }
+                            continue;
+                        }
+
+                        if !matches!(
+                            prop_name.as_str(),
+                            "table"
+                                | "fillable"
+                                | "guarded"
+                                | "hidden"
+                                | "casts"
+                                | "appends"
+                                | "dates"
+                        ) {
+                            // Check if Doctrine relation attribute (`ManyToOne`, `OneToMany`, `ManyToMany`, `OneToOne`)
+                            let mut is_rel = false;
+                            for rkind in ["ManyToOne", "OneToMany", "ManyToMany", "OneToOne"] {
+                                if member_text.contains(rkind) {
+                                    let target = prop_type
+                                        .trim_start_matches('?')
+                                        .rsplit('\\')
+                                        .next()
+                                        .unwrap_or(&prop_type)
+                                        .to_string();
+                                    relations.push(RelationInfo {
+                                        name: prop_name.clone(),
+                                        kind: rkind.to_string(),
+                                        target_class: target,
+                                        line: member.start_position().row as u32,
+                                    });
+                                    is_rel = true;
+                                    break;
+                                }
+                            }
+                            if !is_rel {
+                                push_unique_col(
+                                    &mut columns,
+                                    &prop_name,
+                                    &prop_type,
+                                    nullable,
+                                    file_path,
+                                    member.start_position().row as u32,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if member.kind() == "method_declaration" {
+                let mname = member
+                    .child_by_field_name("name")
+                    .map(|n| source[n.byte_range()].trim())
+                    .unwrap_or("");
+                let mtext = &source[member.byte_range()];
+
+                for rkind in [
+                    "belongsToMany",
+                    "belongsTo",
+                    "hasManyThrough",
+                    "hasOneThrough",
+                    "hasMany",
+                    "hasOne",
+                    "morphMany",
+                    "morphOne",
+                    "morphTo",
+                ] {
+                    let needle = format!("$this->{rkind}(");
+                    if let Some(pos) = mtext.find(&needle) {
+                        let after = &mtext[(pos + needle.len())..];
+                        let target = if let Some(cpos) = after.find("::class") {
+                            after[..cpos]
+                                .trim()
+                                .rsplit('\\')
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
+                        relations.push(RelationInfo {
+                            name: mname.to_string(),
+                            kind: rkind.to_string(),
+                            target_class: target,
+                            line: member.start_position().row as u32,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge migration columns
+    let mut final_cols = Vec::new();
+    let singular = table_name.trim_end_matches('s').to_string();
+    if let Some(mcols) = migration_tables
+        .get(&table_name)
+        .or_else(|| migration_tables.get(&singular))
+    {
+        final_cols.extend(mcols.clone());
+    }
+    for col in columns {
+        if !final_cols.iter().any(|c| c.name == col.name) {
+            final_cols.push(col);
+        }
+    }
+
+    Some(ActiveRecordModelInfo {
+        class_name,
+        fqn,
+        table_name,
+        file_path: file_path.to_path_buf(),
+        columns: final_cols,
+        relations,
+    })
+}
+
+// ── 4. Cross-Framework Console Commands & Configs ────────────────────────────
+
+pub fn index_all_console_commands(project_root: &Path) -> Vec<SymfonyConsoleCommand> {
+    let mut commands = crate::framework::symfony::index_symfony_commands(project_root);
+
+    // Also scan `app/Console/Commands` (Laravel) and `commands/` or `console/controllers/` (Yii2)
+    for entry in WalkDir::new(project_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_dir()
+                || !should_skip_dir(e.file_name().to_str().unwrap_or(""))
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("php") {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+
+        // Laravel `$signature = 'mail:send {user}'`
+        if source.contains("$signature") {
+            let class_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Command")
+                .to_string();
+            for (idx, line) in source.lines().enumerate() {
+                if line.contains("$signature")
+                    && let Some(eq_pos) = line.find('=')
+                    && let Some((sig, _)) = first_quoted_str(&line[(eq_pos + 1)..])
+                {
+                    let cmd_name = sig.split_whitespace().next().unwrap_or(&sig).to_string();
+                    if !commands.iter().any(|c| c.name == cmd_name) {
+                        commands.push(SymfonyConsoleCommand {
+                            name: cmd_name,
+                            description: Some(sig),
+                            class_name: class_name.clone(),
+                            file_path: path.to_path_buf(),
+                            range: TextRange {
+                                start_line: idx as u32,
+                                start_character: 0,
+                                end_line: idx as u32,
+                                end_character: line.len() as u32,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands
+}
+
+pub fn index_all_config_entries(project_root: &Path) -> Vec<ConfigEntry> {
+    let mut entries = Vec::new();
+
+    for (name, param) in crate::framework::symfony::index_symfony_parameters(project_root) {
+        entries.push(ConfigEntry {
+            key: name,
+            value: param.value,
+            file_path: param.file_path,
+            line: param.range.start_line + 1,
+        });
+    }
+
+    let config_dir = project_root.join("config");
+    if config_dir.is_dir() {
+        for entry in WalkDir::new(&config_dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("php") {
+                continue;
+            }
+            let prefix = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config");
+            if let Ok(source) = fs::read_to_string(path)
+                && let Some(tree) = parse_php_tree(&source)
+            {
+                extract_php_config_keys(tree.root_node(), &source, prefix, path, &mut entries);
+            }
+        }
+    }
+
+    entries
+}
+
+fn extract_php_config_keys(
+    node: Node,
+    source: &str,
+    prefix: &str,
+    file_path: &Path,
+    out: &mut Vec<ConfigEntry>,
+) {
+    if node.kind() == "array_element_initializer" {
+        let mut c = node.walk();
+        let children: Vec<Node> = node.named_children(&mut c).collect();
+        if children.len() == 2
+            && let Some(key_str) = unquote_string(&source[children[0].byte_range()])
+        {
+            let val_raw = source[children[1].byte_range()].trim();
+            let first_line = val_raw.lines().next().unwrap_or(val_raw).trim().to_string();
+            out.push(ConfigEntry {
+                key: format!("{prefix}.{key_str}"),
+                value: first_line,
+                file_path: file_path.to_path_buf(),
+                line: children[0].start_position().row as u32 + 1,
+            });
+        }
+    }
+    let mut c = node.walk();
+    for child in node.named_children(&mut c) {
+        extract_php_config_keys(child, source, prefix, file_path, out);
+    }
+}

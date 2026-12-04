@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod laravel;
 pub mod symfony;
 pub mod yii2;
 pub mod yii3;

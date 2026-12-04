@@ -1,0 +1,412 @@
+use crate::framework::detect::detect_quality_tools;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleFinding {
+    pub file: String,
+    pub fixers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisFinding {
+    pub file: String,
+    pub line: Option<u32>,
+    pub message: String,
+    pub identifier: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityReport {
+    pub pint: Vec<StyleFinding>,
+    pub php_cs_fixer: Vec<StyleFinding>,
+    pub phpstan: Vec<AnalysisFinding>,
+    pub psalm: Vec<AnalysisFinding>,
+    pub phpcs: Vec<AnalysisFinding>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchReviewReport {
+    pub base_ref: String,
+    pub changed_files: Vec<String>,
+    pub changed_php_files: Vec<String>,
+    pub diff_stat: String,
+    pub quality: QualityReport,
+}
+
+pub fn extract_json_payload(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(pos) = trimmed.find('[') {
+        candidates.push((pos, '[', ']'));
+    }
+    if let Some(pos) = trimmed.find('{') {
+        candidates.push((pos, '{', '}'));
+    }
+    candidates.sort_by_key(|(pos, _, _)| *pos);
+
+    for (start, _opener, closer) in candidates {
+        if let Some(end) = trimmed.rfind(closer)
+            && end > start
+            && let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+pub fn parse_pint_output(out: &str) -> Vec<StyleFinding> {
+    let Some(payload) = extract_json_payload(out) else {
+        return Vec::new();
+    };
+    let Some(files) = payload.get("files").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for item in files {
+        if let Some(path_str) = item.as_str() {
+            findings.push(StyleFinding {
+                file: path_str.to_string(),
+                fixers: Vec::new(),
+            });
+            continue;
+        }
+        let name = item
+            .get("path")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str());
+        if let Some(file_name) = name {
+            let fixers = item
+                .get("fixers")
+                .or_else(|| item.get("appliedFixers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            findings.push(StyleFinding {
+                file: file_name.to_string(),
+                fixers,
+            });
+        }
+    }
+    findings
+}
+
+pub fn parse_phpstan_output(out: &str) -> Vec<AnalysisFinding> {
+    let Some(payload) = extract_json_payload(out) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    if let Some(files) = payload.get("files").and_then(|v| v.as_object()) {
+        for (file_path, body) in files {
+            if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
+                for m in messages {
+                    findings.push(AnalysisFinding {
+                        file: file_path.clone(),
+                        line: m.get("line").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        message: m
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        identifier: m
+                            .get("identifier")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(errors) = payload.get("errors").and_then(|v| v.as_array()) {
+        for err in errors {
+            if let Some(msg) = err.as_str() {
+                findings.push(AnalysisFinding {
+                    file: String::new(),
+                    line: None,
+                    message: msg.to_string(),
+                    identifier: String::new(),
+                });
+            }
+        }
+    }
+    findings
+}
+
+pub fn parse_psalm_output(out: &str) -> Vec<AnalysisFinding> {
+    let Some(payload) = extract_json_payload(out) else {
+        return Vec::new();
+    };
+    let Some(arr) = payload.as_array() else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for item in arr {
+        if let Some(sev) = item.get("severity").and_then(|v| v.as_str())
+            && sev != "error"
+        {
+            continue;
+        }
+        let file = item
+            .get("file_name")
+            .or_else(|| item.get("file_path"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let line = item
+            .get("line_from")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let message = item
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let identifier = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        findings.push(AnalysisFinding {
+            file,
+            line,
+            message,
+            identifier,
+        });
+    }
+    findings
+}
+
+pub fn parse_phpcs_output(out: &str) -> Vec<AnalysisFinding> {
+    let Some(payload) = extract_json_payload(out) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    if let Some(files) = payload.get("files").and_then(|v| v.as_object()) {
+        for (file_path, body) in files {
+            if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
+                for m in messages {
+                    findings.push(AnalysisFinding {
+                        file: file_path.clone(),
+                        line: m.get("line").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        message: m
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        identifier: m
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    findings
+}
+
+fn run_vendor_tool(
+    root: &Path,
+    bin_name: &str,
+    args: &[&str],
+    extra_paths: &[String],
+) -> Result<String, String> {
+    let local_bin = root.join("vendor").join("bin").join(bin_name);
+    if !local_bin.is_file() {
+        return Err(format!("vendor/bin/{bin_name} not installed"));
+    }
+    let mut cmd = Command::new(&local_bin);
+    cmd.current_dir(root).args(args).args(extra_paths);
+    let output = cmd.output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if stdout.trim().is_empty() && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(stderr.trim().to_string());
+    }
+    Ok(stdout)
+}
+
+pub fn run_quality_checks(root: &Path, paths: &[String]) -> QualityReport {
+    let tools = detect_quality_tools(root);
+    let mut report = QualityReport::default();
+
+    if tools.pint {
+        match run_vendor_tool(root, "pint", &["--test", "--format=json"], paths) {
+            Ok(out) => report.pint = parse_pint_output(&out),
+            Err(reason) => report.skipped.push(format!("pint ({reason})")),
+        }
+    } else if tools.php_cs_fixer {
+        match run_vendor_tool(
+            root,
+            "php-cs-fixer",
+            &["fix", "--dry-run", "--format=json", "--using-cache=no"],
+            paths,
+        ) {
+            Ok(out) => report.php_cs_fixer = parse_pint_output(&out),
+            Err(reason) => report.skipped.push(format!("php-cs-fixer ({reason})")),
+        }
+    } else {
+        report
+            .skipped
+            .push("pint/php-cs-fixer (not configured)".to_string());
+    }
+
+    if tools.phpstan {
+        match run_vendor_tool(
+            root,
+            "phpstan",
+            &[
+                "analyse",
+                "--error-format=json",
+                "--no-progress",
+                "--memory-limit=512M",
+            ],
+            paths,
+        ) {
+            Ok(out) => report.phpstan = parse_phpstan_output(&out),
+            Err(reason) => report.skipped.push(format!("phpstan ({reason})")),
+        }
+    } else {
+        report.skipped.push("phpstan (no phpstan.neon)".to_string());
+    }
+
+    if tools.psalm {
+        match run_vendor_tool(
+            root,
+            "psalm",
+            &["--output-format=json", "--no-progress"],
+            paths,
+        ) {
+            Ok(out) => report.psalm = parse_psalm_output(&out),
+            Err(reason) => report.skipped.push(format!("psalm ({reason})")),
+        }
+    }
+
+    if tools.phpcs {
+        match run_vendor_tool(root, "phpcs", &["--report=json"], paths) {
+            Ok(out) => report.phpcs = parse_phpcs_output(&out),
+            Err(reason) => report.skipped.push(format!("phpcs ({reason})")),
+        }
+    }
+
+    report
+}
+
+pub fn run_branch_review(root: &Path, base_branch: Option<&str>) -> BranchReviewReport {
+    let requested_base = base_branch.unwrap_or("main");
+    let mut effective_base = requested_base.to_string();
+
+    // Verify if requested_base exists in git; otherwise fall back to HEAD
+    let check_ref = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", requested_base])
+        .output();
+    if !check_ref.is_ok_and(|o| o.status.success()) {
+        effective_base = "HEAD".to_string();
+    }
+
+    let names_out = Command::new("git")
+        .current_dir(root)
+        .args(["diff", "--name-only", &effective_base])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let mut changed_files: Vec<String> = names_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if changed_files.is_empty() {
+        let status_out = Command::new("git")
+            .current_dir(root)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        for line in status_out.lines() {
+            if line.len() > 3 {
+                let file = line[3..].trim().to_string();
+                if !file.is_empty() && !changed_files.contains(&file) {
+                    changed_files.push(file);
+                }
+            }
+        }
+    }
+
+    let diff_stat = Command::new("git")
+        .current_dir(root)
+        .args(["diff", "--stat", &effective_base])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let changed_php_files: Vec<String> = changed_files
+        .iter()
+        .filter(|f| f.ends_with(".php"))
+        .cloned()
+        .collect();
+
+    let quality = run_quality_checks(root, &changed_php_files);
+
+    BranchReviewReport {
+        base_ref: effective_base,
+        changed_files,
+        changed_php_files,
+        diff_stat,
+        quality,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_phpstan_psalm_and_pint_with_banners() {
+        let phpstan_raw = r#"Note: Using configuration file /app/phpstan.neon.
+{"totals":{"errors":0,"file_errors":1},"files":{"/app/src/User.php":{"errors":1,"messages":[{"message":"Call to an undefined method User::foo().","line":42,"ignorable":true,"identifier":"method.notFound"}]}},"errors":[]}
+Warning: some trailing notice"#;
+
+        let stan = parse_phpstan_output(phpstan_raw);
+        assert_eq!(stan.len(), 1);
+        assert_eq!(stan[0].file, "/app/src/User.php");
+        assert_eq!(stan[0].line, Some(42));
+        assert_eq!(stan[0].identifier, "method.notFound");
+
+        let psalm_raw = r#"[{"severity":"error","line_from":15,"type":"UndefinedVariable","message":"Cannot find referenced variable $bar","file_name":"src/Service.php"}]"#;
+        let psalm = parse_psalm_output(psalm_raw);
+        assert_eq!(psalm.len(), 1);
+        assert_eq!(psalm[0].file, "src/Service.php");
+        assert_eq!(psalm[0].line, Some(15));
+        assert_eq!(psalm[0].identifier, "UndefinedVariable");
+
+        let pint_raw = r#"{"files":[{"name":"app/Models/User.php","fixers":["ordered_imports"]}]}"#;
+        let pint = parse_pint_output(pint_raw);
+        assert_eq!(pint.len(), 1);
+        assert_eq!(pint[0].file, "app/Models/User.php");
+        assert_eq!(pint[0].fixers, vec!["ordered_imports"]);
+    }
+}

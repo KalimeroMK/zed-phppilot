@@ -290,7 +290,7 @@ fn test_g4_symfony_all_rows_protocol_end_to_end() {
     assert_eq!(param_def["result"]["range"]["start"]["line"], json!(1));
 
     // Row 6: Doctrine Entity ↔ Repository bidirectional definition
-    // `Article.php` line 10 (`class Article`) -> jumps to `ArticleRepository.php`
+    // `Article.php` line 11 (`class Article`) -> jumps to `ArticleRepository.php`
     send_lsp_message(
         &mut stdin,
         &json!({
@@ -299,7 +299,7 @@ fn test_g4_symfony_all_rows_protocol_end_to_end() {
             "method": "textDocument/definition",
             "params": {
                 "textDocument": { "uri": entity_uri },
-                "position": { "line": 10, "character": 8 }
+                "position": { "line": 11, "character": 8 }
             }
         }),
     );
