@@ -1,6 +1,6 @@
 # PHPPilot for Zed: implementation plan
 
-Status: plan, no code yet. Written 2026-12-04.
+Status: P1–P6 implemented and verified in Rust (`KalimeroMK/zed-phppilot`). Written 2026-12-04.
 Owner: KalimeroMK. Reference implementation: `/srv/code/PHPPilot` (github.com/KalimeroMK/PHPPilot).
 
 ---
