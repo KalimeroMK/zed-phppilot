@@ -1,6 +1,6 @@
 # PHPPilot for Zed: implementation plan
 
-Status: P1–P6 implemented and verified in Rust (`KalimeroMK/zed-phppilot`). Written 2026-12-04.
+Status: P1–P5 implemented in Rust (`KalimeroMK/zed-phppilot`) and exercised against real applications on the server (see 15). Not done: P0 (gap log), the manual check in a real Zed (local and remote), a published release, and the registry PR (P6). Written 2026-12-04.
 Owner: KalimeroMK. Reference implementation: `/srv/code/PHPPilot` (github.com/KalimeroMK/PHPPilot).
 
 ---
@@ -604,3 +604,46 @@ Rough total: 7–8 weeks for one person.
 - Laravel Boost: https://github.com/laravel/boost
 - symfony/mcp-sdk: https://github.com/symfony/mcp-sdk
 - Reference implementation: https://github.com/KalimeroMK/PHPPilot (local: `/srv/code/PHPPilot`)
+
+---
+
+## 15. Live test on real applications (2026-12-04)
+
+`phppilot setup`, `lsp` and `mcp` were driven over stdio against symfony/symfony-demo,
+yiisoft/yii2-app-basic, `/srv/code/yii/YiiStarter` (Yii3) and `/srv/code/LaravelEcomm`.
+No Zed was involved: the extension, the setup prompt, gutter icons and the debugger
+are still unverified.
+
+Defects found and fixed, each with a test in `server/tests/p7_regressions.rs`:
+
+| Defect | Fix |
+|---|---|
+| Symfony: 15 of 31 routes were form fields (`$builder->add('username', …)` read as `RoutingConfigurator` routes) | `->add()` is parsed only in `config/` files that name `RoutingConfigurator` |
+| Symfony: `render('blog/index.'.$_format.'.twig')` reported as a missing template | A string literal followed by `.` is not a reference |
+| Yii3: 14 false `phppilot.missing_view` on `$this->renderer->render('Model', …)` | `render()` counts only on `$this` or a receiver that names a view; view diagnostics run only in Yii projects |
+| Laravel: tasks wrapped in `./vendor/bin/sail` because `laravel/sail` is in composer.json | Sail needs a compose file with `laravel.test` or the Sail runtimes |
+| Laravel routes: the route name used as the handler method for an invokable controller; `resource`, `apiResource`, `match` missing | Statement-based parsing up to `;`; resources expanded with `only` / `except` |
+| Every keystroke dropped all project caches (about 190 ms per `didChange` at about 1,000 files) | Caches are invalidated on `didSave`, `workspace/didChangeWatchedFiles` and after 30 s; 2 ms per `didChange` on the same project |
+| MCP answers of 100–245 KB on LaravelEcomm | Compact JSON, relative paths, `limit` / `offset`, summaries for `schema` and `models` |
+| Setup on a remote host wrote a Zed user settings file nobody reads | User settings are skipped there and the lines to add locally are printed (6.3) |
+| Intelephense and Phpactor both enabled, so hovers and completions doubled | Phpactor is off unless `--with-phpactor` (this changes 4.1 and 6.3; owner to confirm) |
+| A second backup in the same second overwrote the first | The backup name gets a counter |
+| External tools could hang the MCP server | `PHPPILOT_TOOL_TIMEOUT_SECS`, default 300 |
+| The extension's context server ignored `context_servers.phppilot.command` | It is read first |
+| Linux release linked against the build runner's glibc; `macos-13` runner | musl targets; Intel macOS cross-compiled on `macos-latest` |
+
+Still open:
+
+- 7.5: no `runnables.scm` is shipped, and an extension cannot add queries to another
+  extension's language. `*Cest` classes get no gutter icon; a PR to `zed-extensions/php`
+  is the only route.
+- `quality`, `branch_review` and `routes` with `runtime: true` run on the host, not
+  through the container wrapper from 7.6.
+- `schema` is empty for a Symfony project without migrations; it does not read
+  Doctrine entity attributes.
+- `schema` lists index definitions as columns (`col_type: "index"`).
+- The extension reads `~/intelephense/licence.txt` with `std::fs` from WASM, which the
+  extension sandbox most likely does not allow. `phppilot setup` writes the key into
+  `.zed/settings.json`, which does not depend on it.
+- No release exists yet, so the extension can only start a `phppilot` found on `PATH`
+  or set in `lsp.phppilot.binary`.

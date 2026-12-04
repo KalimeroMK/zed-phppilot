@@ -66,38 +66,167 @@ pub fn index_laravel_routes(project_root: &Path) -> Vec<SymfonyRoute> {
 }
 
 fn parse_laravel_routes_in_file(source: &str, file_path: &Path, out: &mut Vec<SymfonyRoute>) {
+    const VERBS: [&str; 10] = [
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "options",
+        "any",
+        "match",
+        "resource",
+        "apiResource",
+    ];
     let lines: Vec<&str> = source.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
-        for verb in ["get", "post", "put", "patch", "delete", "options", "any"] {
+        for verb in VERBS {
             let needle = format!("Route::{verb}(");
-            if let Some(pos) = line.find(&needle) {
-                let after = &line[(pos + needle.len())..];
-                if let Some((uri, _)) = first_quoted_str(after) {
-                    let window_end = (idx + 3).min(lines.len());
-                    let window = lines[idx..window_end].join(" ");
-                    let name = extract_chained_name(&window).unwrap_or_default();
-                    let action = extract_laravel_action(&window).unwrap_or_default();
-                    let formatted_uri = if uri.starts_with('/') {
-                        uri
-                    } else {
-                        format!("/{uri}")
-                    };
-                    out.push(SymfonyRoute {
-                        name,
-                        path: formatted_uri,
-                        methods: vec![verb.to_ascii_uppercase()],
-                        controller_action: action,
-                        file_path: file_path.to_path_buf(),
-                        range: TextRange {
-                            start_line: idx as u32,
-                            start_character: pos as u32,
-                            end_line: idx as u32,
-                            end_character: line.len() as u32,
-                        },
-                    });
+            let Some(pos) = line.find(&needle) else {
+                continue;
+            };
+            // The statement runs to the first `;`, which may be a few lines down
+            // when `->name()` / `->middleware()` are chained on their own lines.
+            let window_end = (idx + 8).min(lines.len());
+            let mut statement = lines[idx][(pos + needle.len())..].to_string();
+            for extra in &lines[(idx + 1)..window_end] {
+                if statement.contains(';') {
+                    break;
                 }
+                statement.push(' ');
+                statement.push_str(extra.trim());
             }
+            if let Some(end) = statement.find(';') {
+                statement.truncate(end);
+            }
+
+            let range = TextRange {
+                start_line: idx as u32,
+                start_character: pos as u32,
+                end_line: idx as u32,
+                end_character: line.len() as u32,
+            };
+            let mut args = statement.as_str();
+            let mut methods = vec![verb.to_ascii_uppercase()];
+            if verb == "match" {
+                // Route::match(['get', 'post'], '/uri', ...)
+                let Some(close) = args.find(']') else {
+                    continue;
+                };
+                methods = args[..close]
+                    .split(',')
+                    .filter_map(|m| first_quoted_str(m).map(|(v, _)| v.to_ascii_uppercase()))
+                    .collect();
+                args = &args[(close + 1)..];
+            }
+            let Some((uri, consumed)) = first_quoted_str(args) else {
+                continue;
+            };
+            let rest = &args[consumed..];
+            let formatted_uri = if uri.starts_with('/') {
+                uri.clone()
+            } else {
+                format!("/{uri}")
+            };
+
+            if verb == "resource" || verb == "apiResource" {
+                push_resource_routes(
+                    &uri,
+                    &formatted_uri,
+                    rest,
+                    verb == "apiResource",
+                    file_path,
+                    &range,
+                    out,
+                );
+                continue;
+            }
+
+            out.push(SymfonyRoute {
+                name: extract_chained_name(rest).unwrap_or_default(),
+                path: formatted_uri,
+                methods,
+                controller_action: extract_laravel_action(rest).unwrap_or_default(),
+                file_path: file_path.to_path_buf(),
+                range,
+            });
         }
+    }
+}
+
+/// Expands `Route::resource('photos', PhotoController::class)` into the
+/// conventional actions, honouring `->only([...])` and `->except([...])`.
+fn push_resource_routes(
+    uri: &str,
+    formatted_uri: &str,
+    rest: &str,
+    api_only: bool,
+    file_path: &Path,
+    range: &TextRange,
+    out: &mut Vec<SymfonyRoute>,
+) {
+    let controller = controller_class_before_class_keyword(rest).unwrap_or_default();
+    let base_name = uri.trim_matches('/').replace('/', ".");
+    let param = format!(
+        "{{{}}}",
+        uri.trim_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("id")
+            .trim_end_matches('s')
+            .replace('-', "_")
+    );
+    let listed = |call: &str| -> Option<Vec<String>> {
+        let pos = rest.find(call)?;
+        let tail = &rest[(pos + call.len())..];
+        let end = tail.find(')')?;
+        Some(
+            tail[..end]
+                .split(',')
+                .filter_map(|p| first_quoted_str(p).map(|(v, _)| v))
+                .collect(),
+        )
+    };
+    let only = listed("->only(");
+    let except = listed("->except(");
+
+    let actions: [(&str, &str, String); 7] = [
+        ("index", "GET", formatted_uri.to_string()),
+        ("create", "GET", format!("{formatted_uri}/create")),
+        ("store", "POST", formatted_uri.to_string()),
+        ("show", "GET", format!("{formatted_uri}/{param}")),
+        ("edit", "GET", format!("{formatted_uri}/{param}/edit")),
+        ("update", "PUT", format!("{formatted_uri}/{param}")),
+        ("destroy", "DELETE", format!("{formatted_uri}/{param}")),
+    ];
+    for (action, method, path) in actions {
+        if api_only && matches!(action, "create" | "edit") {
+            continue;
+        }
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.iter().any(|a| a == action))
+        {
+            continue;
+        }
+        if except
+            .as_ref()
+            .is_some_and(|e| e.iter().any(|a| a == action))
+        {
+            continue;
+        }
+        out.push(SymfonyRoute {
+            name: format!("{base_name}.{action}"),
+            path,
+            methods: vec![method.to_string()],
+            controller_action: if controller.is_empty() {
+                action.to_string()
+            } else {
+                format!("{controller}::{action}")
+            },
+            file_path: file_path.to_path_buf(),
+            range: range.clone(),
+        });
     }
 }
 
@@ -127,23 +256,41 @@ fn extract_chained_name(window: &str) -> Option<String> {
     first_quoted_str(&window[(pos + 7)..]).map(|(s, _)| s)
 }
 
-fn extract_laravel_action(window: &str) -> Option<String> {
-    if let Some(class_pos) = window.find("::class") {
-        let before = &window[..class_pos];
-        let ctrl: String = before
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\\')
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let ctrl_short = ctrl.rsplit('\\').next().unwrap_or(&ctrl);
-        let after = &window[(class_pos + 7)..];
-        if let Some((method, _)) = first_quoted_str(after) {
-            return Some(format!("{ctrl_short}::{method}"));
+fn controller_class_before_class_keyword(text: &str) -> Option<String> {
+    let class_pos = text.find("::class")?;
+    let ctrl: String = text[..class_pos]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '\\')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Some(ctrl.rsplit('\\').next().unwrap_or(&ctrl).to_string())
+}
+
+/// `rest` is the route statement after the URI argument.
+fn extract_laravel_action(rest: &str) -> Option<String> {
+    // Only the action argument counts, not chained `->name('x')` calls.
+    let action_arg = rest.split("->").next().unwrap_or(rest);
+    if let Some(class_pos) = action_arg.find("::class") {
+        let ctrl = controller_class_before_class_keyword(action_arg)?;
+        let after = action_arg[(class_pos + 7)..].trim_start();
+        // `[Controller::class, 'method']`; a bare `Controller::class` is invokable.
+        if after.starts_with(',')
+            && let Some((method, _)) = first_quoted_str(after)
+        {
+            return Some(format!("{ctrl}::{method}"));
         }
-        return Some(ctrl_short.to_string());
+        return Some(format!("{ctrl}::__invoke"));
+    }
+    // `'Controller@method'`, or `'method'` inside `Route::controller(...)->group()`.
+    let trimmed = action_arg.trim_start().strip_prefix(',')?.trim_start();
+    if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        return first_quoted_str(trimmed).map(|(s, _)| s.replace('@', "::"));
+    }
+    if trimmed.starts_with("function") || trimmed.starts_with("fn") {
+        return Some("Closure".to_string());
     }
     None
 }

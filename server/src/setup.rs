@@ -49,6 +49,13 @@ pub struct SetupOptions {
     pub cli_intelephense_key: Option<String>,
     pub phppilot_binary: String,
     pub prefer_official_laravel: bool,
+    /// Also enable Phpactor next to Intelephense. Off by default: Zed merges the
+    /// answers of every enabled server, so two general PHP servers show each
+    /// hover and completion twice.
+    pub with_phpactor: bool,
+    /// Edit `auto_install_extensions` in the user settings file. False on a
+    /// remote host, where that file belongs to the machine running the Zed UI.
+    pub write_user_settings: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +65,10 @@ pub struct SetupOutcome {
     pub user_settings_changed: bool,
     pub user_settings_backup: Option<PathBuf>,
     pub user_settings_diff: String,
+    /// Extension ids the project needs in the user's `auto_install_extensions`.
+    pub wanted_extensions: Vec<String>,
+    /// True when the user settings were left alone (`write_user_settings: false`).
+    pub user_settings_skipped: bool,
     pub project_settings_changed: bool,
     pub project_settings_diff: String,
     pub tasks_changed: bool,
@@ -242,6 +253,46 @@ pub fn save_intelephense_licence_file(home_dir: &Path, key: &str) -> Result<Path
     Ok(path)
 }
 
+/// True when this process runs on the server side of a Zed remote project:
+/// there is no Zed user settings file here, and the session came in over SSH
+/// or Zed's remote server is installed. The user's `auto_install_extensions`
+/// then lives on the machine running the Zed UI, out of reach.
+pub fn looks_like_remote_host(home_dir: &Path, user_settings_path: &Path) -> bool {
+    if user_settings_path.is_file() {
+        return false;
+    }
+    std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+        || home_dir.join(".zed_server").is_dir()
+}
+
+/// The JSONC snippet a user pastes into their local Zed `settings.json`.
+pub fn user_settings_snippet(wanted_extensions: &[String]) -> String {
+    let body = wanted_extensions
+        .iter()
+        .map(|id| format!("    \"{id}\": true"))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    format!("\"auto_install_extensions\": {{\n{body}\n  }}")
+}
+
+/// `phppilot` when that name on `PATH` is this very binary, so the project
+/// settings stay valid on another machine; the absolute path otherwise.
+pub fn portable_binary_command(current_exe: &Path) -> String {
+    let on_path = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("phppilot"))
+            .find(|candidate| candidate.is_file())
+    });
+    let same = on_path
+        .is_some_and(|found| fs::canonicalize(found).ok() == fs::canonicalize(current_exe).ok());
+    if same {
+        "phppilot".to_string()
+    } else {
+        current_exe.to_string_lossy().into_owned()
+    }
+}
+
 pub fn marker_file_path(project_root: &Path) -> PathBuf {
     project_root.join(".zed").join("phppilot.json")
 }
@@ -381,6 +432,11 @@ pub fn run_setup(
         )?;
     }
 
+    let wanted_extensions: Vec<String> = ext_ids.iter().map(|s| s.to_string()).collect();
+    let user_settings_skipped = !options.write_user_settings;
+    if user_settings_skipped {
+        new_user_text = old_user_text.clone();
+    }
     let user_settings_changed = new_user_text != old_user_text;
     let user_settings_diff = simple_line_diff(&old_user_text, &new_user_text);
     let mut user_settings_backup = None;
@@ -394,9 +450,18 @@ pub fn run_setup(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let backup_path = options
+            // Two runs in the same second must not overwrite the first backup,
+            // which is the only copy of the user's original file.
+            let mut backup_path = options
                 .user_settings_path
                 .with_extension(format!("json.phppilot-{ts}.bak"));
+            let mut n = 1;
+            while backup_path.exists() {
+                backup_path = options
+                    .user_settings_path
+                    .with_extension(format!("json.phppilot-{ts}-{n}.bak"));
+                n += 1;
+            }
             fs::copy(&options.user_settings_path, &backup_path)?;
             user_settings_backup = Some(backup_path);
         }
@@ -421,7 +486,11 @@ pub fn run_setup(
         }
     }
     php_servers.extend([
-        json!("phpactor"),
+        if options.with_phpactor {
+            json!("phpactor")
+        } else {
+            json!("!phpactor")
+        },
         json!("!phptools"),
         json!("!phpantom"),
         json!("..."),
@@ -497,7 +566,7 @@ pub fn run_setup(
     if profile.quality_tools.phpcs {
         phpactor_init.insert("php_code_sniffer.enabled".to_string(), json!(true));
     }
-    if !phpactor_init.is_empty() {
+    if options.with_phpactor && !phpactor_init.is_empty() {
         desired_entries.push((
             vec!["lsp", "phpactor", "initialization_options"],
             "lsp.phpactor.initialization_options".to_string(),
@@ -632,6 +701,8 @@ pub fn run_setup(
         user_settings_changed,
         user_settings_backup,
         user_settings_diff,
+        wanted_extensions,
+        user_settings_skipped,
         project_settings_changed,
         project_settings_diff,
         tasks_changed,
@@ -725,6 +796,8 @@ mod tests {
             cli_intelephense_key: Some("invalid".to_string()), // Should fall back to Free
             phppilot_binary: "phppilot".to_string(),
             prefer_official_laravel: false,
+            with_phpactor: true,
+            write_user_settings: true,
         };
 
         assert!(needs_setup_prompt(project.path()));

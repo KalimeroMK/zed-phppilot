@@ -19,7 +19,8 @@ use crate::framework::yii3::{
 };
 use crate::index::ProjectIndex;
 use crate::setup::{
-    SetupOptions, needs_setup_prompt, record_declined_setup, resolve_user_settings_path, run_setup,
+    SetupOptions, looks_like_remote_host, needs_setup_prompt, portable_binary_command,
+    record_declined_setup, resolve_user_settings_path, run_setup,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -114,6 +115,13 @@ pub fn compute_document_diagnostics(
                 SymfonyCallAtCursor::Parameter { .. } => {}
             }
         }
+        return diagnostics;
+    }
+
+    if !matches!(
+        index.framework,
+        Some(PhpFramework::Yii2) | Some(PhpFramework::Yii3)
+    ) {
         return diagnostics;
     }
 
@@ -266,8 +274,13 @@ impl LanguageServer for PhpPilotLsp {
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::FULL,
+                text_document_sync: Some(TextDocumentSyncCapability::Options(
+                    TextDocumentSyncOptions {
+                        open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::FULL),
+                        save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                        ..Default::default()
+                    },
                 )),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(false),
@@ -297,6 +310,27 @@ impl LanguageServer for PhpPilotLsp {
     }
 
     async fn initialized(&self, _params: InitializedParams) {
+        // Files change on disk without passing through an open buffer (git
+        // checkout, generators, another editor); ask the client to tell us.
+        let watchers = ["php", "yaml", "yml", "twig", "xlf", "xliff", "xml"]
+            .iter()
+            .map(|ext| FileSystemWatcher {
+                glob_pattern: GlobPattern::String(format!("**/*.{ext}")),
+                kind: None,
+            })
+            .collect();
+        let _ = self
+            .client
+            .register_capability(vec![Registration {
+                id: "phppilot-watched-files".to_string(),
+                method: "workspace/didChangeWatchedFiles".to_string(),
+                register_options: serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
+                    watchers,
+                })
+                .ok(),
+            }])
+            .await;
+
         let root_opt = {
             let guard = self.state.read().await;
             guard.as_ref().map(|idx| idx.root.clone())
@@ -316,7 +350,12 @@ impl LanguageServer for PhpPilotLsp {
 
         let req_params = ShowMessageRequestParams {
             typ: MessageType::INFO,
-            message: format!("PHPPilot: this is a {fw_name} project. Set up Zed for it?"),
+            message: format!(
+                "PHPPilot: this is a {fw_name} project. Set up Zed for it? This writes \
+                 .zed/settings.json, .zed/tasks.json and .zed/debug.json in the project and, \
+                 on a local project, adds the PHP extensions to auto_install_extensions in \
+                 your Zed settings (a backup is kept)."
+            ),
             actions: Some(vec![
                 MessageActionItem {
                     title: "Set up".to_string(),
@@ -342,9 +381,10 @@ impl LanguageServer for PhpPilotLsp {
                 "Set up" => {
                     let (home_dir, user_settings_path) = Self::resolve_home_and_user_settings();
                     let bin_path = std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.to_str().map(ToOwned::to_owned))
-                        .unwrap_or_else(|| "phppilot".to_string());
+                        .map(|p| portable_binary_command(&p))
+                        .unwrap_or_else(|_| "phppilot".to_string());
+                    let write_user_settings =
+                        !looks_like_remote_host(&home_dir, &user_settings_path);
                     let opts = SetupOptions {
                         project_root: root,
                         user_settings_path,
@@ -352,6 +392,8 @@ impl LanguageServer for PhpPilotLsp {
                         cli_intelephense_key: None,
                         phppilot_binary: bin_path,
                         prefer_official_laravel: false,
+                        with_phpactor: false,
+                        write_user_settings,
                     };
                     match run_setup(&opts, None) {
                         Ok(outcome) => {
@@ -360,11 +402,20 @@ impl LanguageServer for PhpPilotLsp {
                             } else {
                                 "Intelephense Free"
                             };
+                            let extensions_note = if outcome.user_settings_skipped {
+                                format!(
+                                    " This is a remote project, so add these to \
+                                     auto_install_extensions in your local Zed settings: {}.",
+                                    outcome.wanted_extensions.join(", ")
+                                )
+                            } else {
+                                String::new()
+                            };
                             self.client
                                 .show_message(
                                     MessageType::INFO,
                                     format!(
-                                        "PHPPilot: Zed configured for {fw_name} ({mode_label})."
+                                        "PHPPilot: Zed configured for {fw_name} ({mode_label}).{extensions_note}"
                                     ),
                                 )
                                 .await;
@@ -418,6 +469,28 @@ impl LanguageServer for PhpPilotLsp {
                 }
             }
             self.publish_diagnostics_for_uri(uri, &path, &text).await;
+        }
+    }
+
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        let mut guard = self.state.write().await;
+        if let Some(index) = guard.as_mut() {
+            if let Ok(path) = params.text_document.uri.to_file_path() {
+                index.forget_file(&path);
+            }
+            index.invalidate_project_caches();
+        }
+    }
+
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let mut guard = self.state.write().await;
+        if let Some(index) = guard.as_mut() {
+            for change in &params.changes {
+                if let Ok(path) = change.uri.to_file_path() {
+                    index.forget_file(&path);
+                }
+            }
+            index.invalidate_project_caches();
         }
     }
 

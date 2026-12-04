@@ -43,18 +43,19 @@ Designed for both local development and **Zed Remote Development** (`zed ssh://u
 - **Console Commands (`#[AsCommand(name: 'app:sync')]`)**: indexed for LSP `workspace/symbol` navigation.
 
 ### 5. MCP Context Server for Zed Agent & Claude Code (`G5`)
-8 static-first MCP tools over stdio (`phppilot mcp`):
-- `routes` — unified route table across Yii3, Yii2, Symfony, and Laravel (with opt-in `runtime: true` console mode).
+8 static-first MCP tools over stdio (`phppilot mcp`). Output is compact JSON with paths relative to the project root. List tools return `{total, offset, returned, items}` and take `limit` (default 50, max 500) and `offset`; `schema` and `models` return a summary with counts on a large project until you pass `table` or `name`.
+- `routes` — unified route table across Yii3, Yii2, Symfony, and Laravel (with opt-in `runtime: true` console mode). The static Laravel table reads the project's own route files, including `Route::resource` / `apiResource` / `match`; routes registered by vendor packages only appear with `runtime: true`.
 - `schema` — database tables and columns parsed from Doctrine, Yii2, Yii3, and Laravel migrations.
 - `models` — ActiveRecord, Doctrine ORM Entities, and Laravel Eloquent models with columns and relations.
 - `module` — vertical slice for a feature/module (models, controllers, views, routes, migrations, tests).
 - `config` — configuration keys and parameters with file and line locations.
 - `commands` — console commands (`#[AsCommand]`, Laravel `$signature`, Yii commands).
-- `quality` — executes and parses JSON output from `phpstan`, `psalm`, `phpcs`, `pint`, and `php-cs-fixer`.
+- `quality` — executes and parses JSON output from `phpstan`, `psalm`, `phpcs`, `pint`, and `php-cs-fixer` in check-only mode. Takes `paths` and `tools`; each tool is killed after `PHPPILOT_TOOL_TIMEOUT_SECS` (default 300). The tools run from `vendor/bin` on the host, not inside the project's container.
 - `branch_review` — `git diff` against a base branch plus `quality` on all modified PHP files.
 
 ### 6. Codeception, Container Tasks, and Xdebug Configuration (`G6`, `G7`, `G8`)
-- **`.zed/tasks.json`**: generates Codeception (`codecept test $ZED_SYMBOL`, per-suite tasks from `tests/*.suite.yml`), Pest, PHPUnit, Pint, PHP-CS-Fixer, PHPStan, Psalm, framework console, and Composer tasks — automatically wrapped for **Laravel Sail** (`./vendor/bin/sail`), **DDEV** (`ddev exec`), **Lando** (`lando`), or **Docker Compose** (`docker compose exec <service>`).
+- **`.zed/tasks.json`**: generates Codeception (`codecept test $ZED_SYMBOL`, per-suite tasks from `tests/*.suite.yml`), Pest, PHPUnit, Pint, PHP-CS-Fixer, PHPStan, Psalm, framework console, and Composer tasks — automatically wrapped for **Laravel Sail** (`./vendor/bin/sail`), **DDEV** (`ddev exec`), **Lando** (`lando`), or **Docker Compose** (`docker compose exec <service>`). Sail is used only when a compose file defines its `laravel.test` service; the `laravel/sail` package alone, which every Laravel skeleton requires, is not enough.
+- **Codeception gutter icons**: the run icon in the gutter comes from the `php` extension's `runnables.scm`, which matches classes named `*Test`. Codeception unit tests get it; `*Cest` classes do not, and another extension cannot add queries to the PHP language. Run a Cest method from the task picker (`task: spawn`) with the cursor in the method.
 - **`.zed/debug.json`**: generates Zed `Xdebug` scenarios with `pathMappings` for Sail (`"/var/www/html": "$ZED_WORKTREE_ROOT"`), Docker Compose (auto-detecting the container mount path from `volumes:`), DDEV, and Lando, while preserving any scenario edited by the user.
 
 ---
@@ -75,6 +76,14 @@ phppilot setup --project /path/to/php-project
 # Non-interactive setup with explicit key (or omit --intelephense-key for Free mode)
 phppilot setup --project /path/to/php-project --intelephense-key YOUR_KEY --non-interactive
 ```
+
+Setup enables Intelephense and PHPPilot and disables Phpactor, because Zed merges the answers of every enabled language server and two general PHP servers show each hover and completion twice. Pass `--with-phpactor` to enable it as well (for its PHPStan / Psalm diagnostics and refactorings).
+
+#### Remote projects
+
+In a remote project `phppilot` runs on the server, but Zed reads `auto_install_extensions` from the settings of the machine that runs its UI. On a host with no Zed settings file that was reached over SSH (or that has `~/.zed_server`), setup leaves the user settings alone and prints the lines to add locally instead. `--skip-user-settings` forces the same behaviour. The Intelephense licence file belongs on the server: `~/intelephense/licence.txt`.
+
+The Linux release binaries are statically linked (musl), so they run on hosts with an older glibc.
 
 ### Use with Claude Code
 ```bash

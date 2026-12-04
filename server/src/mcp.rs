@@ -5,7 +5,10 @@ use crate::framework::laravel::{
 };
 use crate::framework::yii_common::should_skip_dir;
 use crate::index::ProjectIndex;
-use crate::quality::{extract_json_payload, run_branch_review, run_quality_checks};
+use crate::quality::{
+    extract_json_payload, run_branch_review, run_selected_quality_checks, run_with_timeout,
+    tool_timeout,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,11 +92,10 @@ pub fn collect_unified_routes(index: &mut ProjectIndex, runtime: bool) -> Vec<Un
 fn try_runtime_routes(root: &Path, framework: Option<PhpFramework>) -> Option<Vec<UnifiedRoute>> {
     match framework {
         Some(PhpFramework::Laravel) => {
-            let output = Command::new("php")
-                .current_dir(root)
-                .args(["artisan", "route:list", "--json"])
-                .output()
-                .ok()?;
+            let mut cmd = Command::new("php");
+            cmd.current_dir(root)
+                .args(["artisan", "route:list", "--json"]);
+            let output = run_with_timeout(cmd, tool_timeout()).ok()?;
             if !output.status.success() {
                 return None;
             }
@@ -121,11 +123,10 @@ fn try_runtime_routes(root: &Path, framework: Option<PhpFramework>) -> Option<Ve
             Some(routes)
         }
         Some(PhpFramework::Symfony) => {
-            let output = Command::new("php")
-                .current_dir(root)
-                .args(["bin/console", "debug:router", "--format=json"])
-                .output()
-                .ok()?;
+            let mut cmd = Command::new("php");
+            cmd.current_dir(root)
+                .args(["bin/console", "debug:router", "--format=json"]);
+            let output = run_with_timeout(cmd, tool_timeout()).ok()?;
             if !output.status.success() {
                 return None;
             }
@@ -236,91 +237,186 @@ pub fn build_module_vertical_slice(index: &mut ProjectIndex, query: &str) -> Val
     })
 }
 
+const DEFAULT_PAGE_LIMIT: usize = 50;
+const MAX_PAGE_LIMIT: usize = 500;
+/// Up to this many tables or models are returned in full without a filter.
+const SUMMARY_THRESHOLD: usize = 8;
+
+fn lower_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn string_list_arg(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn page_limit(args: &Value) -> usize {
+    args.get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, MAX_PAGE_LIMIT))
+        .unwrap_or(DEFAULT_PAGE_LIMIT)
+}
+
+/// Wraps a JSON array as `{total, offset, returned, items}` and cuts it to the
+/// requested page, adding `next_offset` when more items remain.
+pub fn paginate(items: Value, args: &Value) -> Value {
+    let all = match items {
+        Value::Array(arr) => arr,
+        other => return other,
+    };
+    let total = all.len();
+    let limit = page_limit(args);
+    let offset = args
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0)
+        .min(total);
+    let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    let returned = page.len();
+    let mut result = json!({
+        "total": total,
+        "offset": offset,
+        "returned": returned,
+        "items": page,
+    });
+    if offset + returned < total {
+        result["next_offset"] = json!(offset + returned);
+    }
+    result
+}
+
+/// Replaces a model's `columns` and `relations` arrays with their lengths.
+fn summarize_model(item: &mut Value) {
+    for key in ["columns", "relations"] {
+        if let Some(len) = item.get(key).and_then(|v| v.as_array()).map(Vec::len) {
+            item[key] = json!(len);
+        }
+    }
+}
+
+/// Rewrites every absolute path under the project root as a relative one.
+pub fn relativize_paths(value: &mut Value, root: &Path) {
+    let prefix = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
+    fn walk(value: &mut Value, prefix: &str) {
+        match value {
+            Value::String(s) => {
+                if let Some(rel) = s.strip_prefix(prefix) {
+                    *s = rel.to_string();
+                }
+            }
+            Value::Array(arr) => arr.iter_mut().for_each(|v| walk(v, prefix)),
+            Value::Object(map) => map.values_mut().for_each(|v| walk(v, prefix)),
+            _ => {}
+        }
+    }
+    walk(value, &prefix);
+}
+
 pub fn mcp_tools_list() -> Value {
+    let limit = json!({ "type": "integer", "description": "Maximum items to return (default 50, max 500)" });
+    let offset = json!({ "type": "integer", "description": "Items to skip; use `next_offset` from the previous page" });
     json!([
         {
             "name": "routes",
-            "description": "Route table: name, path, methods, handler, and file location across Yii2, Yii3, Symfony, and Laravel.",
+            "description": "Route table: name, path, methods, handler, file and line, for Yii2, Yii3, Symfony and Laravel. Returns {total, offset, returned, items}; paths are relative to the project root.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string", "description": "Optional substring filter on route name, path, or handler" },
-                    "runtime": { "type": "boolean", "description": "Opt-in runtime mode calling the framework console" }
+                    "filter": { "type": "string", "description": "Substring of the route name, path or handler" },
+                    "runtime": { "type": "boolean", "description": "Ask the framework console instead of reading the source (boots the app)" },
+                    "limit": limit,
+                    "offset": offset
                 }
             }
         },
         {
             "name": "schema",
-            "description": "Database tables and columns parsed from project migrations (Doctrine, Yii2, Yii3, Laravel).",
+            "description": "Database tables and columns read from migrations. Without `table`, a project with many tables returns only table names with column counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "table": { "type": "string", "description": "Optional table name filter" }
+                    "table": { "type": "string", "description": "Substring of the table name; returns the columns of every match" }
                 }
             }
         },
         {
             "name": "models",
-            "description": "Entities, ActiveRecord, and Eloquent classes with columns (from migrations and properties) and relations.",
+            "description": "ActiveRecord, Doctrine entity and Eloquent classes with columns and relations. Without `name`, a project with many models returns a summary with counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Optional model class name filter" }
+                    "name": { "type": "string", "description": "Substring of the class or table name; returns the full models" },
+                    "limit": limit,
+                    "offset": offset
                 }
             }
         },
         {
             "name": "module",
-            "description": "One feature's vertical slice: models, controllers, views, routes, migrations, and tests.",
+            "description": "One feature's files: models, controllers, views, routes, migrations and tests whose name or path contains `name`. Each list is cut to `limit`; `totals` has the full counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Feature or module name (e.g. 'product', 'blog', 'user')" }
+                    "name": { "type": "string", "description": "Module or feature name, e.g. 'Product'" },
+                    "limit": limit
                 },
                 "required": ["name"]
             }
         },
         {
             "name": "config",
-            "description": "Configuration values and parameters and where they are defined.",
+            "description": "Configuration keys and container parameters with their value, file and line.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string", "description": "Optional config key filter" }
+                    "key": { "type": "string", "description": "Substring of the config key, e.g. 'mail.'" },
+                    "limit": limit,
+                    "offset": offset
                 }
             }
         },
         {
             "name": "commands",
-            "description": "Console commands with their arguments/descriptions and class locations.",
+            "description": "Console commands (#[AsCommand], Laravel $signature, Yii commands) with their class and file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string", "description": "Optional command name filter" }
+                    "filter": { "type": "string", "description": "Substring of the command name or class" },
+                    "limit": limit,
+                    "offset": offset
                 }
             }
         },
         {
             "name": "quality",
-            "description": "Findings from the project's own phpstan, psalm, phpcs, pint, and php-cs-fixer.",
+            "description": "Findings from the project's own phpstan, psalm, phpcs, pint and php-cs-fixer, run from vendor/bin in check-only mode. Pass `paths`; a whole-project run can take minutes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "paths": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of file paths to check"
-                    }
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or directories to check, relative to the project root" },
+                    "tools": { "type": "array", "items": { "type": "string", "enum": ["pint", "php-cs-fixer", "phpstan", "psalm", "phpcs"] }, "description": "Run only these tools (default: every configured tool)" }
                 }
             }
         },
         {
             "name": "branch_review",
-            "description": "Git diff against a base branch plus PHP quality tool findings on the changed files.",
+            "description": "Git diff against a base branch plus quality findings on the changed PHP files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "base": { "type": "string", "description": "Base git branch or ref (default: 'main')" }
+                    "base": { "type": "string", "description": "Base branch or ref (default: 'main')" }
                 }
             }
         }
@@ -373,10 +469,7 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                         .get("runtime")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let filter = args
-                        .get("filter")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase());
+                    let filter = lower_arg(&args, "filter");
                     let mut routes = collect_unified_routes(index, runtime);
                     if let Some(f) = filter {
                         routes.retain(|r| {
@@ -385,54 +478,96 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                                 || r.handler.to_ascii_lowercase().contains(&f)
                         });
                     }
-                    Ok(json!(routes))
+                    Ok(paginate(json!(routes), &args))
                 }
                 "schema" => {
-                    let filter = args
-                        .get("table")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase());
+                    let filter = lower_arg(&args, "table");
                     let mut tables = index_all_migration_tables(&index.root);
+                    let detail = filter.is_some() || tables.len() <= SUMMARY_THRESHOLD;
                     if let Some(f) = filter {
                         tables.retain(|k, _| k.to_ascii_lowercase().contains(&f));
                     }
-                    Ok(json!(tables))
+                    let total = tables.len();
+                    let mut names: Vec<&String> = tables.keys().collect();
+                    names.sort();
+                    let mut out = serde_json::Map::new();
+                    for name in names {
+                        let value = if detail {
+                            json!(tables[name])
+                        } else {
+                            json!(tables[name].len())
+                        };
+                        out.insert(name.clone(), value);
+                    }
+                    let mut result = json!({ "total": total, "detail": detail, "tables": out });
+                    if !detail {
+                        result["hint"] = json!(
+                            "Values are column counts. Pass `table` (substring) for the columns."
+                        );
+                    }
+                    Ok(result)
                 }
                 "models" => {
-                    let filter = args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase());
+                    let filter = lower_arg(&args, "name");
                     let tables = index_all_migration_tables(&index.root);
                     let mut models = index_all_project_models(&index.root, &tables);
+                    let detail = filter.is_some() || models.len() <= SUMMARY_THRESHOLD;
                     if let Some(f) = filter {
                         models.retain(|m| {
                             m.class_name.to_ascii_lowercase().contains(&f)
                                 || m.table_name.to_ascii_lowercase().contains(&f)
                         });
                     }
-                    Ok(json!(models))
+                    let mut items = json!(models);
+                    if !detail && let Some(arr) = items.as_array_mut() {
+                        for item in arr {
+                            summarize_model(item);
+                        }
+                    }
+                    let mut result = paginate(items, &args);
+                    result["detail"] = json!(detail);
+                    if !detail {
+                        result["hint"] = json!(
+                            "`columns` and `relations` are counts. Pass `name` (substring) for the full model."
+                        );
+                    }
+                    Ok(result)
                 }
                 "module" => {
                     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    Ok(build_module_vertical_slice(index, name))
+                    if name.trim().is_empty() {
+                        Err("`name` is required".to_string())
+                    } else {
+                        let mut slice = build_module_vertical_slice(index, name);
+                        let limit = page_limit(&args);
+                        if let Some(obj) = slice.as_object_mut() {
+                            let mut counts = serde_json::Map::new();
+                            for (key, value) in obj.iter_mut() {
+                                if let Some(arr) = value.as_array_mut() {
+                                    counts.insert(key.clone(), json!(arr.len()));
+                                    if key == "models" {
+                                        for item in arr.iter_mut() {
+                                            summarize_model(item);
+                                        }
+                                    }
+                                    arr.truncate(limit);
+                                }
+                            }
+                            obj.insert("totals".to_string(), Value::Object(counts));
+                        }
+                        Ok(slice)
+                    }
                 }
                 "config" => {
-                    let filter = args
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase());
+                    let filter = lower_arg(&args, "key");
                     let mut entries = index_all_config_entries(&index.root);
                     if let Some(f) = filter {
                         entries.retain(|e| e.key.to_ascii_lowercase().contains(&f));
                     }
-                    Ok(json!(entries))
+                    Ok(paginate(json!(entries), &args))
                 }
                 "commands" => {
-                    let filter = args
-                        .get("filter")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_ascii_lowercase());
+                    let filter = lower_arg(&args, "filter");
                     let mut cmds = index_all_console_commands(&index.root);
                     if let Some(f) = filter {
                         cmds.retain(|c| {
@@ -440,19 +575,17 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                                 || c.class_name.to_ascii_lowercase().contains(&f)
                         });
                     }
-                    Ok(json!(cmds))
+                    Ok(paginate(json!(cmds), &args))
                 }
                 "quality" => {
-                    let paths: Vec<String> = args
-                        .get("paths")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Ok(json!(run_quality_checks(&index.root, &paths)))
+                    let paths = string_list_arg(&args, "paths");
+                    let tools = string_list_arg(&args, "tools");
+                    let only = (!tools.is_empty()).then_some(tools.as_slice());
+                    Ok(json!(run_selected_quality_checks(
+                        &index.root,
+                        &paths,
+                        only
+                    )))
                 }
                 "branch_review" => {
                     let base = args.get("base").and_then(|v| v.as_str());
@@ -462,8 +595,11 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
             };
 
             match payload_result {
-                Ok(val) => {
-                    let body = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
+                Ok(mut val) => {
+                    // Compact JSON with project-relative paths: the reader is
+                    // an agent, and every byte here is context it pays for.
+                    relativize_paths(&mut val, &index.root);
+                    let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
                     id.map(|id| {
                         json!({
                             "jsonrpc": "2.0",

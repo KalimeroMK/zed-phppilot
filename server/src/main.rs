@@ -2,7 +2,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use phppilot::lsp::run_lsp_stdio;
 use phppilot::mcp::run_mcp_stdio;
-use phppilot::setup::{IntelephenseMode, SetupOptions, resolve_user_settings_path, run_setup};
+use phppilot::setup::{
+    IntelephenseMode, SetupOptions, looks_like_remote_host, portable_binary_command,
+    resolve_user_settings_path, run_setup, user_settings_snippet,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -44,6 +47,13 @@ enum Commands {
         /// Do not prompt interactively for an Intelephense key
         #[arg(long, default_value_t = false)]
         non_interactive: bool,
+        /// Also enable Phpactor next to Intelephense (hovers and completions appear twice)
+        #[arg(long, default_value_t = false)]
+        with_phpactor: bool,
+        /// Leave the Zed user settings alone and print what to add instead.
+        /// This is automatic on a remote host, where that file is on the machine running Zed
+        #[arg(long, default_value_t = false)]
+        skip_user_settings: bool,
     },
 }
 
@@ -77,6 +87,8 @@ async fn main() -> Result<()> {
             user_settings,
             official_laravel,
             non_interactive,
+            with_phpactor,
+            skip_user_settings,
         } => {
             let project_root = match project {
                 Some(p) => p,
@@ -97,9 +109,10 @@ async fn main() -> Result<()> {
             };
 
             let binary_path = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.to_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "phppilot".to_string());
+                .map(|p| portable_binary_command(&p))
+                .unwrap_or_else(|_| "phppilot".to_string());
+            let write_user_settings =
+                !skip_user_settings && !looks_like_remote_host(&home_dir, &user_settings_path);
 
             let opts = SetupOptions {
                 project_root,
@@ -108,6 +121,8 @@ async fn main() -> Result<()> {
                 cli_intelephense_key: intelephense_key,
                 phppilot_binary: binary_path,
                 prefer_official_laravel: official_laravel,
+                with_phpactor,
+                write_user_settings,
             };
 
             let can_prompt = !non_interactive && io::stdin().is_terminal();
@@ -134,7 +149,12 @@ async fn main() -> Result<()> {
                 }
             }
 
-            if outcome.user_settings_changed {
+            if outcome.user_settings_skipped {
+                println!(
+                    "User settings: not touched. Zed reads them on the machine that runs its UI.\nAdd this to the settings.json there (Zed: \"zed: open settings file\"):\n  {}",
+                    user_settings_snippet(&outcome.wanted_extensions)
+                );
+            } else if outcome.user_settings_changed {
                 if let Some(bak) = &outcome.user_settings_backup {
                     println!("Backup written to: {}", bak.display());
                 }
@@ -154,6 +174,10 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!("Project settings: no changes needed.");
+            }
+
+            for warning in &outcome.warnings {
+                println!("Warning: {warning}");
             }
 
             Ok(())

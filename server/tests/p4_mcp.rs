@@ -90,11 +90,13 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
         );
 
         let routes = call_mcp_tool(&mut stdin, &mut stdout, 2, "routes", json!({}));
-        assert_eq!(routes[0]["name"], json!("orders.index"));
-        assert_eq!(routes[0]["path"], json!("/orders"));
+        assert_eq!(routes["items"][0]["name"], json!("orders.index"));
+        assert_eq!(routes["items"][0]["path"], json!("/orders"));
 
         let schema = call_mcp_tool(&mut stdin, &mut stdout, 3, "schema", json!({}));
-        let order_cols = schema["orders"].as_array().expect("orders table columns");
+        let order_cols = schema["tables"]["orders"]
+            .as_array()
+            .expect("orders table columns");
         let col_names: Vec<&str> = order_cols
             .iter()
             .filter_map(|c| c["name"].as_str())
@@ -105,8 +107,8 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
         assert!(col_names.contains(&"created_at"));
 
         let models = call_mcp_tool(&mut stdin, &mut stdout, 4, "models", json!({}));
-        assert_eq!(models[0]["class_name"], json!("Order"));
-        assert_eq!(models[0]["relations"][0]["name"], json!("items"));
+        assert_eq!(models["items"][0]["class_name"], json!("Order"));
+        assert_eq!(models["items"][0]["relations"][0]["name"], json!("items"));
 
         let module = call_mcp_tool(
             &mut stdin,
@@ -125,10 +127,10 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
             "config",
             json!({"key": "app.name"}),
         );
-        assert_eq!(config[0]["key"], json!("app.name"));
+        assert_eq!(config["items"][0]["key"], json!("app.name"));
 
         let commands = call_mcp_tool(&mut stdin, &mut stdout, 7, "commands", json!({}));
-        assert_eq!(commands[0]["name"], json!("orders:sync"));
+        assert_eq!(commands["items"][0]["name"], json!("orders:sync"));
 
         let quality = call_mcp_tool(&mut stdin, &mut stdout, 8, "quality", json!({}));
         assert!(quality["skipped"].is_array());
@@ -153,7 +155,7 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
         let routes = call_mcp_tool(&mut stdin, &mut stdout, 10, "routes", json!({}));
-        let rnames: Vec<&str> = routes
+        let rnames: Vec<&str> = routes["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -163,11 +165,14 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
         assert!(rnames.contains(&"yaml_home"));
 
         let schema = call_mcp_tool(&mut stdin, &mut stdout, 11, "schema", json!({}));
-        assert!(schema["articles"].is_array());
+        assert!(schema["tables"]["articles"].is_array());
 
         let models = call_mcp_tool(&mut stdin, &mut stdout, 12, "models", json!({}));
-        assert_eq!(models[0]["class_name"], json!("Article"));
-        assert_eq!(models[0]["relations"][0]["name"], json!("category"));
+        assert_eq!(models["items"][0]["class_name"], json!("Article"));
+        assert_eq!(
+            models["items"][0]["relations"][0]["name"],
+            json!("category")
+        );
 
         let config = call_mcp_tool(
             &mut stdin,
@@ -176,10 +181,10 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
             "config",
             json!({"key": "admin_email"}),
         );
-        assert_eq!(config[0]["key"], json!("app.admin_email"));
+        assert_eq!(config["items"][0]["key"], json!("app.admin_email"));
 
         let commands = call_mcp_tool(&mut stdin, &mut stdout, 14, "commands", json!({}));
-        assert_eq!(commands[0]["name"], json!("app:sync-users"));
+        assert_eq!(commands["items"][0]["name"], json!("app:sync-users"));
 
         drop(stdin);
         let _ = child.wait();
@@ -199,13 +204,13 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
         let routes = call_mcp_tool(&mut stdin, &mut stdout, 20, "routes", json!({}));
-        assert!(!routes.as_array().unwrap().is_empty());
+        assert!(!routes["items"].as_array().unwrap().is_empty());
 
         let schema = call_mcp_tool(&mut stdin, &mut stdout, 21, "schema", json!({}));
-        assert!(!schema.as_object().unwrap().is_empty());
+        assert!(!schema["tables"].as_object().unwrap().is_empty());
 
         let models = call_mcp_tool(&mut stdin, &mut stdout, 22, "models", json!({}));
-        assert_eq!(models[0]["class_name"], json!(expected_model));
+        assert_eq!(models["items"][0]["class_name"], json!(expected_model));
 
         let module = call_mcp_tool(
             &mut stdin,

@@ -18,13 +18,16 @@ use crate::framework::yii3::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+const CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct ProjectIndex {
     pub root: PathBuf,
     pub framework: Option<PhpFramework>,
     open_buffers: HashMap<PathBuf, String>,
+    caches_built_at: Instant,
     yii3_route_cache: HashMap<PathBuf, (Option<SystemTime>, Vec<Yii3Route>)>,
     aliases_cache: Option<BTreeMap<String, YiiAliasEntry>>,
     translations_cache: Option<Vec<TranslationEntry>>,
@@ -46,6 +49,7 @@ impl ProjectIndex {
             root,
             framework,
             open_buffers: HashMap::new(),
+            caches_built_at: Instant::now(),
             yii3_route_cache: HashMap::new(),
             aliases_cache: None,
             translations_cache: None,
@@ -62,6 +66,7 @@ impl ProjectIndex {
     }
 
     pub fn invalidate_project_caches(&mut self) {
+        self.caches_built_at = Instant::now();
         self.aliases_cache = None;
         self.translations_cache = None;
         self.yii2_actions_cache = None;
@@ -75,16 +80,30 @@ impl ProjectIndex {
         self.symfony_commands_cache = None;
     }
 
+    /// Records the unsaved text of a buffer. The project-wide caches are built
+    /// from files on disk, so an edit cannot change them until it is saved;
+    /// dropping them here would re-index the whole project on every keystroke.
     pub fn update_open_buffer(&mut self, path: PathBuf, content: String) {
         self.yii3_route_cache.remove(&path);
-        self.invalidate_project_caches();
         self.open_buffers.insert(path, content);
     }
 
     pub fn close_open_buffer(&mut self, path: &Path) {
         self.open_buffers.remove(path);
         self.yii3_route_cache.remove(path);
-        self.invalidate_project_caches();
+    }
+
+    /// Forgets the per-file cache entry of a file that changed on disk.
+    pub fn forget_file(&mut self, path: &Path) {
+        self.yii3_route_cache.remove(path);
+    }
+
+    /// Drops caches that are older than `CACHE_TTL`, as a safety net for
+    /// clients that do not report file changes.
+    fn expire_stale_caches(&mut self) {
+        if self.caches_built_at.elapsed() >= CACHE_TTL {
+            self.invalidate_project_caches();
+        }
     }
 
     pub fn get_document_text(&self, path: &Path) -> Option<String> {
@@ -129,6 +148,7 @@ impl ProjectIndex {
     }
 
     pub fn yii_aliases(&mut self) -> BTreeMap<String, YiiAliasEntry> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.aliases_cache {
             return cached.clone();
         }
@@ -138,6 +158,7 @@ impl ProjectIndex {
     }
 
     pub fn yii_translations(&mut self) -> Vec<TranslationEntry> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.translations_cache {
             return cached.clone();
         }
@@ -147,6 +168,7 @@ impl ProjectIndex {
     }
 
     pub fn yii2_controller_actions(&mut self) -> Vec<Yii2ActionEntry> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.yii2_actions_cache {
             return cached.clone();
         }
@@ -156,6 +178,7 @@ impl ProjectIndex {
     }
 
     pub fn yii2_components(&mut self) -> BTreeMap<String, Yii2ComponentEntry> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.yii2_components_cache {
             return cached.clone();
         }
@@ -165,6 +188,7 @@ impl ProjectIndex {
     }
 
     pub fn yii3_di_bindings(&mut self) -> Vec<Yii3DiBinding> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.yii3_di_cache {
             return cached.clone();
         }
@@ -174,6 +198,7 @@ impl ProjectIndex {
     }
 
     pub fn active_record_models(&mut self) -> HashMap<String, ActiveRecordModelInfo> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.models_cache {
             return cached.clone();
         }
@@ -184,6 +209,7 @@ impl ProjectIndex {
     }
 
     pub fn symfony_routes(&mut self) -> Vec<SymfonyRoute> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.symfony_routes_cache {
             return cached.clone();
         }
@@ -193,6 +219,7 @@ impl ProjectIndex {
     }
 
     pub fn symfony_translations(&mut self) -> Vec<SymfonyTranslationEntry> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.symfony_translations_cache {
             return cached.clone();
         }
@@ -202,6 +229,7 @@ impl ProjectIndex {
     }
 
     pub fn symfony_parameters(&mut self) -> BTreeMap<String, SymfonyParameter> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.symfony_params_cache {
             return cached.clone();
         }
@@ -211,6 +239,7 @@ impl ProjectIndex {
     }
 
     pub fn doctrine_entity_repositories(&mut self) -> Vec<DoctrineEntityRepoPair> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.doctrine_pairs_cache {
             return cached.clone();
         }
@@ -220,6 +249,7 @@ impl ProjectIndex {
     }
 
     pub fn symfony_commands(&mut self) -> Vec<SymfonyConsoleCommand> {
+        self.expire_stale_caches();
         if let Some(cached) = &self.symfony_commands_cache {
             return cached.clone();
         }

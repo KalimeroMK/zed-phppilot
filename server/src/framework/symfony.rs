@@ -62,7 +62,10 @@ pub fn index_symfony_routes(project_root: &Path) -> Vec<SymfonyRoute> {
                 if source.contains("Route") {
                     parse_php_route_attributes(&source, path, &mut routes);
                 }
-                if source.contains("->add(") {
+                if sub == "config"
+                    && source.contains("RoutingConfigurator")
+                    && source.contains("->add(")
+                {
                     parse_php_routing_configurator(&source, path, &mut routes);
                 }
             }
@@ -1164,6 +1167,16 @@ fn detect_php_symfony_call(
     let quote_open = (range.start_character as usize).saturating_sub(1);
     let before = line_str[..quote_open].trim_end();
     let before_paren = before.strip_suffix('(')?.trim_end();
+
+    // A literal followed by `.` is only one piece of a concatenated name
+    // (`'blog/index.' . $format . '.twig'`); it cannot be resolved statically.
+    let after_quote = line_str
+        .get((range.end_character as usize + 1)..)
+        .unwrap_or("")
+        .trim_start();
+    if after_quote.starts_with('.') {
+        return None;
+    }
 
     let fn_name: String = before_paren
         .chars()

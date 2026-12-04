@@ -168,12 +168,26 @@ pub fn find_all_yii2_render_calls(source: &str) -> Vec<(String, TextRange)> {
     calls
 }
 
+/// `$this->render()` (Yii2 controllers and views) and anything that names a
+/// view renderer (`$this->viewRenderer`, `$this->view`, `$view`). Other
+/// receivers such as `$this->renderer` or `$twig` are unrelated `render()`
+/// methods and must not produce view diagnostics.
+pub fn is_view_render_receiver(receiver: &str) -> bool {
+    let r = receiver.trim();
+    r == "$this" || r.to_ascii_lowercase().contains("view")
+}
+
 fn walk_yii2_render_calls(node: Node, source: &str, out: &mut Vec<(String, TextRange)>) {
     if node.kind() == "member_call_expression"
         && let Some(name_node) = node.child_by_field_name("name")
     {
         let method_name = &source[name_node.byte_range()];
+        let receiver = node
+            .child_by_field_name("object")
+            .map(|n| &source[n.byte_range()])
+            .unwrap_or("");
         if matches!(method_name, "render" | "renderPartial" | "renderAjax")
+            && is_view_render_receiver(receiver)
             && let Some(args_node) = node.child_by_field_name("arguments")
         {
             let mut c = args_node.walk();

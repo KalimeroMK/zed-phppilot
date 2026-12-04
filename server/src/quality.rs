@@ -1,8 +1,10 @@
 use crate::framework::detect::detect_quality_tools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleFinding {
@@ -219,6 +221,65 @@ pub fn parse_phpcs_output(out: &str) -> Vec<AnalysisFinding> {
     findings
 }
 
+/// How long an external project tool may run before it is killed. A whole
+/// project PHPStan run can take minutes, and the MCP server answers one
+/// request at a time, so a hung tool would block every later call.
+pub fn tool_timeout() -> Duration {
+    std::env::var("PHPPILOT_TOOL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(300))
+}
+
+/// Runs a command to completion, killing it when it exceeds `timeout`.
+pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    // Drain both pipes on their own threads so a chatty tool cannot fill a
+    // pipe buffer and stall while we wait for it.
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    Ok(Output {
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
+}
+
 fn run_vendor_tool(
     root: &Path,
     bin_name: &str,
@@ -231,7 +292,7 @@ fn run_vendor_tool(
     }
     let mut cmd = Command::new(&local_bin);
     cmd.current_dir(root).args(args).args(extra_paths);
-    let output = cmd.output().map_err(|e| e.to_string())?;
+    let output = run_with_timeout(cmd, tool_timeout())?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if stdout.trim().is_empty() && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -241,7 +302,25 @@ fn run_vendor_tool(
 }
 
 pub fn run_quality_checks(root: &Path, paths: &[String]) -> QualityReport {
-    let tools = detect_quality_tools(root);
+    run_selected_quality_checks(root, paths, None)
+}
+
+/// `only` restricts the run to the named tools (`pint`, `php-cs-fixer`,
+/// `phpstan`, `psalm`, `phpcs`); `None` runs every tool the project configures.
+pub fn run_selected_quality_checks(
+    root: &Path,
+    paths: &[String],
+    only: Option<&[String]>,
+) -> QualityReport {
+    let mut tools = detect_quality_tools(root);
+    if let Some(only) = only {
+        let wanted = |name: &str| only.iter().any(|t| t.eq_ignore_ascii_case(name));
+        tools.pint &= wanted("pint");
+        tools.php_cs_fixer &= wanted("php-cs-fixer") || wanted("php_cs_fixer");
+        tools.phpstan &= wanted("phpstan");
+        tools.psalm &= wanted("psalm");
+        tools.phpcs &= wanted("phpcs");
+    }
     let mut report = QualityReport::default();
 
     if tools.pint {
@@ -253,7 +332,13 @@ pub fn run_quality_checks(root: &Path, paths: &[String]) -> QualityReport {
         match run_vendor_tool(
             root,
             "php-cs-fixer",
-            &["fix", "--dry-run", "--format=json", "--using-cache=no"],
+            &[
+                "fix",
+                "--dry-run",
+                "--format=json",
+                "--using-cache=no",
+                "-v",
+            ],
             paths,
         ) {
             Ok(out) => report.php_cs_fixer = parse_pint_output(&out),

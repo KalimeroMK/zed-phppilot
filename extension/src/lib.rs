@@ -1,5 +1,5 @@
 use std::fs;
-use zed_extension_api::settings::LspSettings;
+use zed_extension_api::settings::{ContextServerSettings, LspSettings};
 use zed_extension_api::{
     self as zed, Architecture, ContextServerId, DownloadedFileType, GithubReleaseOptions,
     LanguageServerId, LanguageServerInstallationStatus, Os, Project, Result, Worktree, serde_json,
@@ -22,7 +22,13 @@ impl PhpPilotExtension {
     ) -> Result<(String, DownloadedFileType, &'static str)> {
         let (os_str, file_type, bin_name) = match os {
             Os::Mac => ("apple-darwin", DownloadedFileType::GzipTar, "phppilot"),
-            Os::Linux => ("unknown-linux-gnu", DownloadedFileType::GzipTar, "phppilot"),
+            // Statically linked musl build: a remote host can run an older glibc
+            // than the machine the release was built on.
+            Os::Linux => (
+                "unknown-linux-musl",
+                DownloadedFileType::GzipTar,
+                "phppilot",
+            ),
             Os::Windows => ("pc-windows-msvc", DownloadedFileType::Zip, "phppilot.exe"),
         };
         let arch_str = match arch {
@@ -255,11 +261,28 @@ impl zed::Extension for PhpPilotExtension {
     fn context_server_command(
         &mut self,
         context_server_id: &ContextServerId,
-        _project: &Project,
+        project: &Project,
     ) -> Result<zed::Command> {
         if context_server_id.as_ref() != Self::CONTEXT_SERVER_ID {
             return Err(format!("unknown context server: {context_server_id}"));
         }
+
+        // `context_servers.phppilot.command` in the settings wins, the same
+        // way `lsp.phppilot.binary` does for the language server. A project
+        // has no worktree handle here, so `PATH` cannot be searched.
+        let configured = ContextServerSettings::for_project(Self::CONTEXT_SERVER_ID, project)
+            .ok()
+            .and_then(|s| s.command);
+        if let Some(command) = configured
+            && let Some(path) = command.path
+        {
+            return Ok(zed::Command {
+                command: path,
+                args: command.arguments.unwrap_or_else(|| vec!["mcp".to_string()]),
+                env: command.env.unwrap_or_default().into_iter().collect(),
+            });
+        }
+
         let binary_path = self.resolve_binary_path(None, None)?;
         Ok(zed::Command {
             command: binary_path,
@@ -301,7 +324,7 @@ mod tests {
 
         let (name, kind, bin) =
             PhpPilotExtension::platform_asset_name(Os::Linux, Architecture::X8664).unwrap();
-        assert_eq!(name, "phppilot-x86_64-unknown-linux-gnu.tar.gz");
+        assert_eq!(name, "phppilot-x86_64-unknown-linux-musl.tar.gz");
         assert!(matches!(kind, DownloadedFileType::GzipTar));
         assert_eq!(bin, "phppilot");
 

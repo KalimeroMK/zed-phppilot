@@ -84,6 +84,8 @@ fn test_g1_bootstrap_all_four_fixtures_and_idempotence() {
             cli_intelephense_key: None,
             phppilot_binary: "phppilot".to_string(),
             prefer_official_laravel: false,
+            with_phpactor: true,
+            write_user_settings: true,
         };
 
         let outcome1 = run_setup(&opts, None).unwrap();
@@ -212,6 +214,22 @@ fn test_lsp_protocol_end_to_end_yii3_setup_completion_and_definition() {
             "jsonrpc": "2.0",
             "method": "initialized",
             "params": {}
+        }),
+    );
+
+    // The server first registers for file-change notifications.
+    let register_req = read_lsp_message(&mut stdout);
+    assert_eq!(register_req["method"], "client/registerCapability");
+    assert_eq!(
+        register_req["params"]["registrations"][0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    send_lsp_message(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": register_req["id"],
+            "result": null
         }),
     );
 
@@ -379,7 +397,13 @@ fn test_mcp_protocol_routes_tool_on_yii3_fixture() {
     stdout.read_line(&mut line).unwrap();
     let call_resp: Value = serde_json::from_str(&line).unwrap();
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
-    let routes: Vec<Value> = serde_json::from_str(text).unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["total"], 3);
+    let routes = payload["items"].as_array().unwrap();
+    assert!(
+        routes[0]["file"].as_str().unwrap().starts_with("config/"),
+        "paths are relative to the project root"
+    );
     assert_eq!(routes.len(), 3);
     assert_eq!(routes[0]["name"], "site/index");
     assert_eq!(routes[1]["name"], "blog/index");

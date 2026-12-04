@@ -145,9 +145,23 @@ pub fn detect_test_runner(root: &Path) -> Option<TestRunner> {
     None
 }
 
+pub const COMPOSE_FILE_NAMES: [&str; 4] = [
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+];
+
 pub fn detect_container(root: &Path) -> Option<ContainerKind> {
+    // `laravel/sail` is in the require-dev of every Laravel skeleton, so the
+    // package alone proves nothing. Sail is in use when a compose file defines
+    // its service (`laravel.test`) or builds from the Sail runtimes.
     if let Ok(body) = fs::read_to_string(root.join("composer.json"))
         && body.contains("laravel/sail")
+        && COMPOSE_FILE_NAMES.iter().any(|name| {
+            fs::read_to_string(root.join(name))
+                .is_ok_and(|c| c.contains("laravel.test") || c.contains("vendor/laravel/sail"))
+        })
     {
         return Some(ContainerKind::Sail);
     }
@@ -157,12 +171,7 @@ pub fn detect_container(root: &Path) -> Option<ContainerKind> {
     if root.join(".lando.yml").is_file() {
         return Some(ContainerKind::Lando);
     }
-    for name in [
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "compose.yml",
-        "compose.yaml",
-    ] {
+    for name in COMPOSE_FILE_NAMES {
         if root.join(name).is_file() {
             return Some(ContainerKind::DockerCompose);
         }

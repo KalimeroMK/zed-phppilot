@@ -123,6 +123,8 @@ fn test_g7_and_g8_sail_container_tasks_and_xdebug_path_mappings_with_user_edit_p
         cli_intelephense_key: None,
         phppilot_binary: "phppilot".to_string(),
         prefer_official_laravel: false,
+        with_phpactor: true,
+        write_user_settings: true,
     };
 
     let outcome1 = run_setup(&opts, None).unwrap();
@@ -243,6 +245,8 @@ fn test_docker_compose_multiple_services_and_custom_docroot_warning() {
         cli_intelephense_key: None,
         phppilot_binary: "phppilot".to_string(),
         prefer_official_laravel: false,
+        with_phpactor: true,
+        write_user_settings: true,
     };
 
     let outcome = run_setup(&opts, None).unwrap();
