@@ -1,0 +1,31 @@
+[package]
+name = "phppilot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "PHPPilot LSP, MCP server, and Zed project bootstrapper for PHP, Yii2, Yii3, Symfony, and Laravel"
+repository = "https://github.com/KalimeroMK/zed-phppilot"
+
+[[bin]]
+name = "phppilot"
+path = "src/main.rs"
+
+[lib]
+name = "phppilot"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tower-lsp = "0.20"
+tree-sitter = "0.24"
+tree-sitter-json = "0.24"
+tree-sitter-php = "0.23"
+url = "2.5"
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.13"

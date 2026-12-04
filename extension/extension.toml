@@ -1,0 +1,19 @@
+id = "phppilot"
+name = "PHPPilot"
+description = "PHP, Yii2, Yii3, Symfony, and Laravel framework intelligence, static MCP context server, and automatic project setup with Intelephense Premium/Free support."
+version = "0.1.0"
+schema_version = 1
+authors = ["Zoran Bogoevski <zbogoevski@gmail.com>"]
+repository = "https://github.com/KalimeroMK/zed-phppilot"
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[language_servers.phppilot]
+name = "PHPPilot"
+languages = ["PHP", "Blade", "Twig", "YAML"]
+language_ids = { PHP = "php", Blade = "blade", Twig = "twig", YAML = "yaml" }
+
+[context_servers.phppilot]
+name = "PHPPilot"

@@ -1,0 +1,7 @@
+{
+  "name": "fixture/yii2-app",
+  "require": {
+    "php": ">=8.2.0",
+    "yiisoft/yii2": "~2.0.50"
+  }
+}

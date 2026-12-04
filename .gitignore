@@ -1,0 +1,6 @@
+/target/
+/extension/target/
+/extension/extension.wasm
+/server/target/
+**/*.rs.bk
+.DS_Store

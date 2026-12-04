@@ -1,0 +1,8 @@
+{
+  "name": "fixture/yii3-app",
+  "require": {
+    "php": "^8.2",
+    "yiisoft/yii-runner": "^2.1",
+    "yiisoft/router": "^4.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "fixture/symfony-app",
+  "require": {
+    "php": ">=8.2",
+    "symfony/framework-bundle": "^7.1",
+    "symfony/twig-bundle": "^7.1"
+  }
+}
