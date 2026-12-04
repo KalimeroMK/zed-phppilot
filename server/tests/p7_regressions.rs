@@ -362,3 +362,38 @@ fn cest_target_is_the_test_method_around_the_cursor() {
         "In SuiteManager.php line 64:\nFunctionalTester class doesn't exist in suite folder.\nRun the 'build' command to generate it"
     );
 }
+
+#[test]
+fn a_signature_property_outside_a_command_class_is_not_a_command() {
+    use phppilot::framework::laravel::index_all_console_commands;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "artisan", "#!/usr/bin/env php\n");
+    write(
+        root,
+        "app/Console/Commands/BulkTestRun.php",
+        "<?php\nnamespace App\\Console\\Commands;\nuse Illuminate\\Console\\Command;\nclass BulkTestRun extends Command\n{\n    protected $signature = 'bulk:run {--force}';\n}\n",
+    );
+    write(
+        root,
+        "app/Helpers/SignHelper.php",
+        "<?php\nclass SignHelper\n{\n    public $signature = '';\n}\n",
+    );
+    write(
+        root,
+        "app/Mail/CallerSchedule.php",
+        "<?php\nclass CallerSchedule extends Mailable\n{\n    public $signature = '<div style=\"width: 100%;\">Regards</div>';\n}\n",
+    );
+    // A command class whose `$signature` is not a command name is skipped too.
+    write(
+        root,
+        "app/Console/Commands/Broken.php",
+        "<?php\nclass Broken extends BaseCommand\n{\n    protected $signature = '';\n}\n",
+    );
+
+    let names: Vec<String> = index_all_console_commands(root)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, vec!["bulk:run".to_string()]);
+}

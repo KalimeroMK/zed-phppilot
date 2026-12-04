@@ -892,6 +892,31 @@ fn parse_eloquent_or_doctrine_model(
 
 // ── 4. Cross-Framework Console Commands & Configs ────────────────────────────
 
+/// True when a class in `source` extends something named `…Command`
+/// (`Command`, `Illuminate\\Console\\Command`, `BaseCommand`).
+fn extends_a_command(source: &str) -> bool {
+    source.split("extends").skip(1).any(|rest| {
+        let parent: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\\'))
+            .collect();
+        parent
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .ends_with("Command")
+    })
+}
+
+/// `mail:send`, `app:sync-users`: what Artisan accepts as a command name.
+fn is_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
+}
+
 pub fn index_all_console_commands(project_root: &Path) -> Vec<SymfonyConsoleCommand> {
     let mut commands = crate::framework::symfony::index_symfony_commands(project_root);
 
@@ -915,7 +940,9 @@ pub fn index_all_console_commands(project_root: &Path) -> Vec<SymfonyConsoleComm
         };
 
         // Laravel `$signature = 'mail:send {user}'`
-        if source.contains("$signature") {
+        // Only a console command class: other classes also have a
+        // `$signature` property (a signing helper, an HTML email signature).
+        if source.contains("$signature") && extends_a_command(&source) {
             let class_name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -927,7 +954,7 @@ pub fn index_all_console_commands(project_root: &Path) -> Vec<SymfonyConsoleComm
                     && let Some((sig, _)) = first_quoted_str(&line[(eq_pos + 1)..])
                 {
                     let cmd_name = sig.split_whitespace().next().unwrap_or(&sig).to_string();
-                    if !commands.iter().any(|c| c.name == cmd_name) {
+                    if is_command_name(&cmd_name) && !commands.iter().any(|c| c.name == cmd_name) {
                         commands.push(SymfonyConsoleCommand {
                             name: cmd_name,
                             description: Some(sig),

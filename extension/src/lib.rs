@@ -158,26 +158,12 @@ impl PhpPilotExtension {
             }
         }
 
-        let home = env_vars
-            .iter()
-            .find_map(|(k, v)| (k == "HOME" || k == "USERPROFILE").then_some(v.as_str()));
-
-        if let Some(home_dir) = home {
-            for rel in [
-                "intelephense/licence.txt",
-                "intelephense/license.txt",
-                ".config/intelephense/licence.txt",
-                ".config/intelephense/license.txt",
-            ] {
-                let candidate_path = format!("{}/{rel}", home_dir.trim_end_matches('/'));
-                if let Ok(content) = fs::read_to_string(&candidate_path)
-                    && Self::is_valid_intelephense_key(&content)
-                {
-                    return Some(content.trim().to_string());
-                }
-            }
-        }
-
+        // The licence files under the home directory are not read here: Zed
+        // runs an extension in a WASI sandbox whose only preopened directory
+        // is the extension's own work directory (`build_wasi_ctx` in
+        // `crates/extension_host/src/wasm_host.rs`), so `std::fs` cannot reach
+        // them. `phppilot setup` runs natively, reads them, and writes the key
+        // to `lsp.intelephense.initialization_options` in `.zed/settings.json`.
         None
     }
 }
