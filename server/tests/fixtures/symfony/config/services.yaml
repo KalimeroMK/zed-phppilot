@@ -1,0 +1,8 @@
+parameters:
+    app.admin_email: 'admin@example.com'
+    app.site_name: 'Symfony PHPPilot'
+
+services:
+    App\Service\Mailer:
+        arguments:
+            $sender: '%app.admin_email%'

@@ -1,0 +1,4 @@
+yaml_home:
+    path: /yaml-home
+    controller: App\Controller\HomeController::index
+    methods: [GET]

@@ -1,4 +1,8 @@
 use crate::framework::detect::{PhpFramework, detect_php_framework};
+use crate::framework::symfony::{
+    SymfonyCallAtCursor, detect_symfony_call_at_cursor, find_all_symfony_references_in_document,
+    list_symfony_templates, resolve_symfony_template_candidates,
+};
 use crate::framework::yii_common::{
     TranslationCursor, detect_member_access_at_cursor, detect_translation_call_at_cursor,
     expand_alias_string, find_all_yii_t_calls, string_literal_at_cursor,
@@ -46,6 +50,72 @@ pub fn compute_document_diagnostics(
     doc_text: &str,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    // Symfony diagnostics (routes, templates, translations across PHP and Twig)
+    if index.framework == Some(PhpFramework::Symfony) || ext == "twig" {
+        let sym_routes = index.symfony_routes();
+        let sym_trans = index.symfony_translations();
+        for call in find_all_symfony_references_in_document(doc_text, file_path) {
+            match call {
+                SymfonyCallAtCursor::Route { name, range, .. } => {
+                    if !sym_routes.is_empty() && !sym_routes.iter().any(|r| r.name == name) {
+                        diagnostics.push(Diagnostic {
+                            range: to_lsp_range(&range),
+                            severity: Some(DiagnosticSeverity::WARNING),
+                            code: Some(NumberOrString::String(
+                                "phppilot.missing_route".to_string(),
+                            )),
+                            source: Some("phppilot".to_string()),
+                            message: format!("Symfony route '{name}' is not defined"),
+                            ..Default::default()
+                        });
+                    }
+                }
+                SymfonyCallAtCursor::Template { name, range, .. } => {
+                    let candidates = resolve_symfony_template_candidates(&name, &index.root);
+                    if !candidates.is_empty() && !candidates.iter().any(|p| p.is_file()) {
+                        let preferred_target = &candidates[0];
+                        let display_rel = preferred_target
+                            .strip_prefix(&index.root)
+                            .unwrap_or(preferred_target)
+                            .display();
+                        diagnostics.push(Diagnostic {
+                            range: to_lsp_range(&range),
+                            severity: Some(DiagnosticSeverity::WARNING),
+                            code: Some(NumberOrString::String(
+                                "phppilot.missing_template".to_string(),
+                            )),
+                            source: Some("phppilot".to_string()),
+                            message: format!("Template file '{display_rel}' does not exist"),
+                            data: Some(json!({
+                                "kind": "create_template",
+                                "target_path": preferred_target.to_string_lossy(),
+                                "display_rel": display_rel.to_string(),
+                            })),
+                            ..Default::default()
+                        });
+                    }
+                }
+                SymfonyCallAtCursor::Translation { key, range, .. } => {
+                    if !sym_trans.is_empty() && !sym_trans.iter().any(|t| t.key == key) {
+                        diagnostics.push(Diagnostic {
+                            range: to_lsp_range(&range),
+                            severity: Some(DiagnosticSeverity::WARNING),
+                            code: Some(NumberOrString::String(
+                                "phppilot.missing_translation".to_string(),
+                            )),
+                            source: Some("phppilot".to_string()),
+                            message: format!("Translation key '{key}' is not defined"),
+                            ..Default::default()
+                        });
+                    }
+                }
+                SymfonyCallAtCursor::Parameter { .. } => {}
+            }
+        }
+        return diagnostics;
+    }
 
     // 1. Missing Yii2 / Yii3 controller views (`$this->render('missing')`)
     for (view_name, range) in find_all_yii2_render_calls(doc_text) {
@@ -208,12 +278,15 @@ impl LanguageServer for PhpPilotLsp {
                         ".".to_string(),
                         "@".to_string(),
                         ">".to_string(),
+                        "%".to_string(),
+                        "|".to_string(),
                     ]),
                     ..Default::default()
                 }),
                 definition_provider: Some(OneOf::Left(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                workspace_symbol_provider: Some(OneOf::Left(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -375,6 +448,96 @@ impl LanguageServer for PhpPilotLsp {
         let Some(doc_text) = index.get_document_text(&file_path) else {
             return Ok(None);
         };
+
+        let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+        // 0. Symfony calls across PHP, Twig, and YAML (`#[Route]`, Twig templates, translations, `%param%`)
+        if (index.framework == Some(PhpFramework::Symfony)
+            || matches!(ext, "twig" | "yaml" | "yml"))
+            && let Some(sym_call) =
+                detect_symfony_call_at_cursor(&doc_text, &file_path, pos.line, pos.character)
+        {
+            let mut items = Vec::new();
+            match sym_call {
+                SymfonyCallAtCursor::Route { prefix, range, .. } => {
+                    let edit_range = to_lsp_range(&range);
+                    for route in index.symfony_routes() {
+                        if route.name.starts_with(&prefix) {
+                            let methods = route.methods.join("|");
+                            items.push(CompletionItem {
+                                label: route.name.clone(),
+                                kind: Some(CompletionItemKind::VALUE),
+                                detail: Some(format!(
+                                    "[{methods}] {} ({})",
+                                    route.path, route.controller_action
+                                )),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: route.name,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Template { prefix, range, .. } => {
+                    let edit_range = to_lsp_range(&range);
+                    for (tname, tpath) in list_symfony_templates(&index.root) {
+                        if tname.starts_with(&prefix) {
+                            items.push(CompletionItem {
+                                label: tname.clone(),
+                                kind: Some(CompletionItemKind::FILE),
+                                detail: Some(tpath.display().to_string()),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: tname,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Translation { prefix, range, .. } => {
+                    let edit_range = to_lsp_range(&range);
+                    let mut seen = BTreeSet::new();
+                    for entry in index.symfony_translations() {
+                        if entry.key.starts_with(&prefix) && seen.insert(entry.key.clone()) {
+                            items.push(CompletionItem {
+                                label: entry.key.clone(),
+                                kind: Some(CompletionItemKind::TEXT),
+                                detail: Some(format!(
+                                    "[{}.{}] {}",
+                                    entry.domain, entry.locale, entry.value
+                                )),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: entry.key,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Parameter { prefix, range, .. } => {
+                    let edit_range = to_lsp_range(&range);
+                    for (pname, param) in index.symfony_parameters() {
+                        if pname.starts_with(&prefix) {
+                            items.push(CompletionItem {
+                                label: pname.clone(),
+                                kind: Some(CompletionItemKind::CONSTANT),
+                                detail: Some(param.value),
+                                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                                    range: edit_range,
+                                    new_text: pname,
+                                })),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
 
         // 1. Yii alias completion (`'@app/...'`)
         if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
@@ -715,6 +878,98 @@ impl LanguageServer for PhpPilotLsp {
         let Some(doc_text) = index.get_document_text(&file_path) else {
             return Ok(None);
         };
+
+        let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+        // 0. Symfony calls across PHP, Twig, and YAML (`#[Route]`, Twig templates, translations, `%param%`)
+        if (index.framework == Some(PhpFramework::Symfony)
+            || matches!(ext, "twig" | "yaml" | "yml"))
+            && let Some(sym_call) =
+                detect_symfony_call_at_cursor(&doc_text, &file_path, pos.line, pos.character)
+        {
+            let mut locations = Vec::new();
+            match sym_call {
+                SymfonyCallAtCursor::Route { name, .. } => {
+                    for route in index.symfony_routes() {
+                        if route.name == name
+                            && let Ok(uri) = Url::from_file_path(&route.file_path)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: to_lsp_range(&route.range),
+                            });
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Template { name, .. } => {
+                    for cand in resolve_symfony_template_candidates(&name, &index.root) {
+                        if cand.is_file()
+                            && let Ok(uri) = Url::from_file_path(&cand)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: Range::default(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Translation { key, .. } => {
+                    for entry in index.symfony_translations() {
+                        if entry.key == key
+                            && let Ok(uri) = Url::from_file_path(&entry.file_path)
+                        {
+                            locations.push(Location {
+                                uri,
+                                range: to_lsp_range(&entry.range),
+                            });
+                        }
+                    }
+                }
+                SymfonyCallAtCursor::Parameter { name, .. } => {
+                    let params_map = index.symfony_parameters();
+                    if let Some(param) = params_map.get(&name)
+                        && let Ok(uri) = Url::from_file_path(&param.file_path)
+                    {
+                        locations.push(Location {
+                            uri,
+                            range: to_lsp_range(&param.range),
+                        });
+                    }
+                }
+            }
+            if !locations.is_empty() {
+                return Ok(Some(if locations.len() == 1 {
+                    GotoDefinitionResponse::Scalar(locations.into_iter().next().unwrap())
+                } else {
+                    GotoDefinitionResponse::Array(locations)
+                }));
+            }
+        }
+
+        // Doctrine Entity ↔ Repository bidirectional go-to-definition
+        if let Some(ident) = detect_identifier_at_cursor(&doc_text, pos.line, pos.character) {
+            for pair in index.doctrine_entity_repositories() {
+                if file_path == pair.entity_file
+                    && (ident == pair.entity_class || ident == pair.repository_class)
+                    && let Ok(uri) = Url::from_file_path(&pair.repository_file)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: to_lsp_range(&pair.repository_range),
+                    })));
+                }
+                if file_path == pair.repository_file
+                    && (ident == pair.repository_class || ident == pair.entity_class)
+                    && let Ok(uri) = Url::from_file_path(&pair.entity_file)
+                {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri,
+                        range: to_lsp_range(&pair.entity_range),
+                    })));
+                }
+            }
+        }
 
         // 1. Yii alias go-to-definition (`'@app/...'` or `Yii::getAlias('@app/...')`)
         if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
@@ -1106,7 +1361,8 @@ impl LanguageServer for PhpPilotLsp {
             if diag.range.start.line <= req_line
                 && req_line <= diag.range.end.line
                 && let Some(data) = &diag.data
-                && data.get("kind").and_then(|v| v.as_str()) == Some("create_view")
+                && let Some(kind) = data.get("kind").and_then(|v| v.as_str())
+                && matches!(kind, "create_view" | "create_template")
                 && let Some(target_path_str) = data.get("target_path").and_then(|v| v.as_str())
                 && let Ok(target_uri) = Url::from_file_path(target_path_str)
             {
@@ -1114,6 +1370,18 @@ impl LanguageServer for PhpPilotLsp {
                     .get("display_rel")
                     .and_then(|v| v.as_str())
                     .unwrap_or(target_path_str);
+
+                let (title, initial_content) = if kind == "create_template" {
+                    (
+                        format!("Create template '{display_rel}'"),
+                        "{# Template created by PHPPilot #}\n".to_string(),
+                    )
+                } else {
+                    (
+                        format!("Create view '{display_rel}'"),
+                        "<?php\n\ndeclare(strict_types=1);\n".to_string(),
+                    )
+                };
 
                 let create_op = DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
                     uri: target_uri.clone(),
@@ -1130,12 +1398,12 @@ impl LanguageServer for PhpPilotLsp {
                     },
                     edits: vec![OneOf::Left(TextEdit {
                         range: Range::default(),
-                        new_text: "<?php\n\ndeclare(strict_types=1);\n".to_string(),
+                        new_text: initial_content,
                     })],
                 });
 
                 actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                    title: format!("Create view '{display_rel}'"),
+                    title,
                     kind: Some(CodeActionKind::QUICKFIX),
                     diagnostics: Some(vec![diag]),
                     edit: Some(WorkspaceEdit {
@@ -1156,6 +1424,40 @@ impl LanguageServer for PhpPilotLsp {
         } else {
             Ok(Some(actions))
         }
+    }
+
+    #[allow(deprecated)]
+    async fn symbol(
+        &self,
+        params: WorkspaceSymbolParams,
+    ) -> Result<Option<Vec<SymbolInformation>>> {
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+
+        let query = params.query.to_ascii_lowercase();
+        let mut symbols = Vec::new();
+        for cmd in index.symfony_commands() {
+            if (query.is_empty()
+                || cmd.name.to_ascii_lowercase().contains(&query)
+                || cmd.class_name.to_ascii_lowercase().contains(&query))
+                && let Ok(uri) = Url::from_file_path(&cmd.file_path)
+            {
+                symbols.push(SymbolInformation {
+                    name: cmd.name,
+                    kind: SymbolKind::FUNCTION,
+                    tags: None,
+                    deprecated: None,
+                    location: Location {
+                        uri,
+                        range: to_lsp_range(&cmd.range),
+                    },
+                    container_name: Some(cmd.class_name),
+                });
+            }
+        }
+        Ok(Some(symbols))
     }
 }
 

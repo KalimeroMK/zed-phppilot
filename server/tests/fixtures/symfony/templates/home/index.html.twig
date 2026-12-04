@@ -1,0 +1,6 @@
+{% extends 'base.html.twig' %}
+
+{% block body %}
+    <a href="{{ path('blog_list') }}">{{ 'nav.home'|trans }}</a>
+    {% include 'home/missing_partial.html.twig' %}
+{% endblock %}

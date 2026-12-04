@@ -1,4 +1,9 @@
 use crate::framework::detect::{PhpFramework, detect_php_framework};
+use crate::framework::symfony::{
+    DoctrineEntityRepoPair, SymfonyConsoleCommand, SymfonyParameter, SymfonyRoute,
+    SymfonyTranslationEntry, index_doctrine_entity_repositories, index_symfony_commands,
+    index_symfony_parameters, index_symfony_routes, index_symfony_translations,
+};
 use crate::framework::yii_common::{
     ActiveRecordModelInfo, TranslationEntry, YiiAliasEntry, collect_yii_aliases,
     index_active_record_models, index_migration_tables, index_yii_translations,
@@ -27,6 +32,11 @@ pub struct ProjectIndex {
     yii2_components_cache: Option<BTreeMap<String, Yii2ComponentEntry>>,
     yii3_di_cache: Option<Vec<Yii3DiBinding>>,
     models_cache: Option<HashMap<String, ActiveRecordModelInfo>>,
+    symfony_routes_cache: Option<Vec<SymfonyRoute>>,
+    symfony_translations_cache: Option<Vec<SymfonyTranslationEntry>>,
+    symfony_params_cache: Option<BTreeMap<String, SymfonyParameter>>,
+    doctrine_pairs_cache: Option<Vec<DoctrineEntityRepoPair>>,
+    symfony_commands_cache: Option<Vec<SymfonyConsoleCommand>>,
 }
 
 impl ProjectIndex {
@@ -43,6 +53,11 @@ impl ProjectIndex {
             yii2_components_cache: None,
             yii3_di_cache: None,
             models_cache: None,
+            symfony_routes_cache: None,
+            symfony_translations_cache: None,
+            symfony_params_cache: None,
+            doctrine_pairs_cache: None,
+            symfony_commands_cache: None,
         }
     }
 
@@ -53,6 +68,11 @@ impl ProjectIndex {
         self.yii2_components_cache = None;
         self.yii3_di_cache = None;
         self.models_cache = None;
+        self.symfony_routes_cache = None;
+        self.symfony_translations_cache = None;
+        self.symfony_params_cache = None;
+        self.doctrine_pairs_cache = None;
+        self.symfony_commands_cache = None;
     }
 
     pub fn update_open_buffer(&mut self, path: PathBuf, content: String) {
@@ -161,5 +181,50 @@ impl ProjectIndex {
         let models = index_active_record_models(&self.root, &tables);
         self.models_cache = Some(models.clone());
         models
+    }
+
+    pub fn symfony_routes(&mut self) -> Vec<SymfonyRoute> {
+        if let Some(cached) = &self.symfony_routes_cache {
+            return cached.clone();
+        }
+        let routes = index_symfony_routes(&self.root);
+        self.symfony_routes_cache = Some(routes.clone());
+        routes
+    }
+
+    pub fn symfony_translations(&mut self) -> Vec<SymfonyTranslationEntry> {
+        if let Some(cached) = &self.symfony_translations_cache {
+            return cached.clone();
+        }
+        let entries = index_symfony_translations(&self.root);
+        self.symfony_translations_cache = Some(entries.clone());
+        entries
+    }
+
+    pub fn symfony_parameters(&mut self) -> BTreeMap<String, SymfonyParameter> {
+        if let Some(cached) = &self.symfony_params_cache {
+            return cached.clone();
+        }
+        let params = index_symfony_parameters(&self.root);
+        self.symfony_params_cache = Some(params.clone());
+        params
+    }
+
+    pub fn doctrine_entity_repositories(&mut self) -> Vec<DoctrineEntityRepoPair> {
+        if let Some(cached) = &self.doctrine_pairs_cache {
+            return cached.clone();
+        }
+        let pairs = index_doctrine_entity_repositories(&self.root);
+        self.doctrine_pairs_cache = Some(pairs.clone());
+        pairs
+    }
+
+    pub fn symfony_commands(&mut self) -> Vec<SymfonyConsoleCommand> {
+        if let Some(cached) = &self.symfony_commands_cache {
+            return cached.clone();
+        }
+        let commands = index_symfony_commands(&self.root);
+        self.symfony_commands_cache = Some(commands.clone());
+        commands
     }
 }
