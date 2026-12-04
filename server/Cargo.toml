@@ -28,4 +28,5 @@ url = "2.5"
 walkdir = "2.5"
 
 [dev-dependencies]
+streaming-iterator = "0.1"
 tempfile = "3.13"

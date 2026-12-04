@@ -668,6 +668,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "streaming-iterator",
  "tempfile",
  "tokio",
  "tower-lsp",

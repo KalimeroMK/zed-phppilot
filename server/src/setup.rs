@@ -1,5 +1,7 @@
+use crate::debug::{XDEBUG_DEFAULT_PORT, build_debug_configurations, merge_debug_scenarios};
 use crate::framework::detect::{PhpFramework, ProjectProfile, detect_project_profile};
 use crate::parse::jsonc::{parse_jsonc, set_jsonc_value, simple_line_diff};
+use crate::tasks::{build_project_tasks, merge_task_templates};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +35,10 @@ pub struct PhpPilotMarker {
     pub owned_keys: Vec<String>,
     #[serde(default)]
     pub owned_values: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub owned_tasks: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub owned_debug_scenarios: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +60,9 @@ pub struct SetupOutcome {
     pub user_settings_diff: String,
     pub project_settings_changed: bool,
     pub project_settings_diff: String,
+    pub tasks_changed: bool,
+    pub debug_changed: bool,
+    pub warnings: Vec<String>,
     pub marker_path: PathBuf,
 }
 
@@ -265,6 +274,8 @@ pub fn record_declined_setup(project_root: &Path) -> Result<PathBuf> {
         intelephense_mode: "none".to_string(),
         owned_keys: Vec::new(),
         owned_values: BTreeMap::new(),
+        owned_tasks: BTreeMap::new(),
+        owned_debug_scenarios: BTreeMap::new(),
     };
     let path = marker_file_path(project_root);
     fs::write(&path, serde_json::to_string_pretty(&marker)? + "\n")?;
@@ -544,6 +555,55 @@ pub fn run_setup(
         fs::write(&project_settings_path, &new_project_text)?;
     }
 
+    // 3. Generate and merge `.zed/tasks.json` (G6 Codeception + G7 container wrapper)
+    let tasks_path = zed_dir.join("tasks.json");
+    let old_tasks_text = fs::read_to_string(&tasks_path).unwrap_or_default();
+    let existing_tasks_arr: Vec<Value> = parse_jsonc(&old_tasks_text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let prev_owned_tasks = existing_marker
+        .as_ref()
+        .map(|m| m.owned_tasks.clone())
+        .unwrap_or_default();
+    let generated_tasks = build_project_tasks(&options.project_root);
+    let (merged_tasks, owned_tasks) = merge_task_templates(
+        &existing_tasks_arr,
+        &generated_tasks.tasks,
+        &prev_owned_tasks,
+    );
+    let new_tasks_text = serde_json::to_string_pretty(&merged_tasks)? + "\n";
+    let tasks_changed = new_tasks_text != old_tasks_text;
+    if tasks_changed {
+        fs::write(&tasks_path, &new_tasks_text)?;
+    }
+
+    // 4. Generate and merge `.zed/debug.json` (G8 Xdebug with pathMappings)
+    let debug_path = zed_dir.join("debug.json");
+    let old_debug_text = fs::read_to_string(&debug_path).unwrap_or_default();
+    let existing_debug_arr: Vec<Value> = parse_jsonc(&old_debug_text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let prev_owned_debug = existing_marker
+        .as_ref()
+        .map(|m| m.owned_debug_scenarios.clone())
+        .unwrap_or_default();
+    let generated_debug = build_debug_configurations(&options.project_root, XDEBUG_DEFAULT_PORT);
+    let (merged_debug, owned_debug_scenarios) = merge_debug_scenarios(
+        &existing_debug_arr,
+        &generated_debug.scenarios,
+        &prev_owned_debug,
+    );
+    let new_debug_text = serde_json::to_string_pretty(&merged_debug)? + "\n";
+    let debug_changed = new_debug_text != old_debug_text;
+    if debug_changed {
+        fs::write(&debug_path, &new_debug_text)?;
+    }
+
+    let mut warnings = generated_tasks.warnings;
+    warnings.extend(generated_debug.warnings);
+
     let marker = PhpPilotMarker {
         phppilot: true,
         version: PHPPILOT_VERSION.to_string(),
@@ -556,6 +616,8 @@ pub fn run_setup(
         },
         owned_keys,
         owned_values,
+        owned_tasks,
+        owned_debug_scenarios,
     };
     let marker_path = marker_file_path(&options.project_root);
     let new_marker_json = serde_json::to_string_pretty(&marker)? + "\n";
@@ -572,6 +634,9 @@ pub fn run_setup(
         user_settings_diff,
         project_settings_changed,
         project_settings_diff,
+        tasks_changed,
+        debug_changed,
+        warnings,
         marker_path,
     })
 }
