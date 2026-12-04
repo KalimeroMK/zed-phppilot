@@ -1,10 +1,15 @@
 pub mod debug;
+pub mod devtools;
 pub mod exec;
+pub mod extra;
 pub mod framework;
 pub mod index;
 pub mod lsp;
 pub mod mcp;
+pub mod outline;
 pub mod parse;
 pub mod quality;
 pub mod setup;
 pub mod tasks;
+pub mod textutil;
+pub mod usages;

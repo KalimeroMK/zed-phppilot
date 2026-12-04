@@ -652,3 +652,38 @@ Still open:
   `.zed/settings.json`, which does not depend on it.
 - Nothing has been checked in a real Zed yet: the extension, the setup prompt, the
   code actions in the editor and the debugger.
+
+---
+
+## 16. Features added after 0.1.1 (2026-12-04)
+
+Chosen after checking `zed-industries/extensions/extensions.toml` (1,616 entries): no
+entry has Symfony, Yii, Doctrine, PHPStan, Rector, Pint or PHP-CS-Fixer in its id.
+What other extensions already do stays out of scope: everything Laravel (`laravel`,
+`laravel-official`, `blade`), Twig completion and inlay hints (`twig`, which ships the
+Twiggy language server), coverage (`test-coverage-highlight-lsp`, `coverage-lsp`),
+`phpcs` / `phpmd` / `psalm` / `phpmago-lsp`, `composer-lsp`, SQL and database access
+(`sql`, `sqldex-lsp`, `mcp-server-mysql`), HTTP clients, snippets.
+
+| Feature | Module | Verified live on |
+|---|---|---|
+| Find references, rename (routes), code lens | `server/src/usages.rs` | symfony-demo, YiiStarter |
+| Outline: routes, Twig blocks and macros | `server/src/outline.rs` | symfony-demo, YiiStarter |
+| Doctrine fields | `server/src/extra.rs` | symfony-demo |
+| Symfony services, `#[Autowire]` | `server/src/extra.rs`, `framework/extra_index.rs` | symfony-demo, with a probe config file |
+| Environment variables | same | symfony-demo |
+| Yii ActiveRecord columns, relations, `rules()`; Yii2 RBAC; Yii3 params | same | yii2-app-basic with probe files, YiiStarter |
+| MCP `services`, `tests`, `logs` | `server/src/mcp.rs`, `server/src/devtools.rs` | symfony-demo (`logs` only in tests: the apps had no log file) |
+
+Tests: `server/tests/p8_features.rs`.
+
+Not done, by the owner's choice: PHPStan, Rector and Pint / PHP-CS-Fixer diagnostics
+in the editor.
+
+Not done, and worth doing from `phppilot setup` because they are configuration, not
+code: Twiggy settings for Symfony projects, format on save with Pint or PHP-CS-Fixer,
+and `test-coverage-highlight-lsp` in `auto_install_extensions`.
+
+To check in a real Zed before relying on them: whether code lenses and document
+symbols from a second language server are shown, and whether Twig template
+go-to-definition now appears twice (Twiggy also provides it).

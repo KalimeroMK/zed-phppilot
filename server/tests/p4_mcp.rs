@@ -85,6 +85,9 @@ fn test_g5_mcp_all_eight_tools_across_all_fixtures() {
                 "config",
                 "commands",
                 "quality",
+                "services",
+                "tests",
+                "logs",
                 "branch_review"
             ]
         );

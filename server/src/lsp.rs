@@ -1,4 +1,5 @@
 use crate::exec::project_command;
+use crate::extra::resolve_at;
 use crate::framework::detect::{PhpFramework, detect_php_framework};
 use crate::framework::symfony::{
     SymfonyCallAtCursor, detect_symfony_call_at_cursor, find_all_symfony_references_in_document,
@@ -19,12 +20,16 @@ use crate::framework::yii3::{
     list_yii3_views, resolve_yii3_view_candidates,
 };
 use crate::index::ProjectIndex;
+use crate::outline::{OutlineKind, document_outline};
 use crate::quality::{run_with_timeout, tool_timeout};
 use crate::setup::{
     SetupOptions, looks_like_remote_host, needs_setup_prompt, portable_binary_command,
     record_declined_setup, resolve_user_settings_path, run_setup,
 };
 use crate::tasks::cest_target_at_line;
+use crate::usages::{
+    SymbolKind as UsageKind, definition_sites, is_valid_route_name, references_to, symbol_at,
+};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
@@ -98,6 +103,47 @@ pub fn compute_document_diagnostics(
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    // `%env(NAME)%` that no dotenv file of the project defines. A hint, not a
+    // warning: the variable can also come from the server's environment.
+    if matches!(ext, "yaml" | "yml") && doc_text.contains("%env(") {
+        for (line_idx, line_str) in doc_text.lines().enumerate() {
+            if line_str.trim_start().starts_with('#') {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(pos) = line_str[from..].find("%env(") {
+                let open = from + pos + 5;
+                let close = line_str[open..]
+                    .find(')')
+                    .map_or(line_str.len(), |c| open + c);
+                // `%env(default:fallback:NAME)%` is allowed to be undefined.
+                if line_str[open..close].contains("default:") {
+                    from = close.max(open);
+                    continue;
+                }
+                if let Some(found) =
+                    resolve_at(index, file_path, doc_text, line_idx as u32, close as u32)
+                    && found.is_unknown()
+                {
+                    diagnostics.push(Diagnostic {
+                        range: to_lsp_range(&found.range),
+                        severity: Some(DiagnosticSeverity::HINT),
+                        code: Some(NumberOrString::String(
+                            "phppilot.undefined_env".to_string(),
+                        )),
+                        source: Some("phppilot".to_string()),
+                        message: format!(
+                            "Environment variable '{}' is not defined in any .env file of the project",
+                            found.value
+                        ),
+                        ..Default::default()
+                    });
+                }
+                from = close.max(open);
+            }
+        }
+    }
 
     // Symfony diagnostics (routes, templates, translations across PHP and Twig)
     if index.framework == Some(PhpFramework::Symfony) || ext == "twig" {
@@ -346,6 +392,15 @@ impl LanguageServer for PhpPilotLsp {
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
+                references_provider: Some(OneOf::Left(true)),
+                rename_provider: Some(OneOf::Right(RenameOptions {
+                    prepare_provider: Some(true),
+                    work_done_progress_options: Default::default(),
+                })),
+                code_lens_provider: Some(CodeLensOptions {
+                    resolve_provider: Some(false),
+                }),
+                document_symbol_provider: Some(OneOf::Left(true)),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: vec![RUN_CODECEPTION_COMMAND.to_string()],
                     ..Default::default()
@@ -571,6 +626,37 @@ impl LanguageServer for PhpPilotLsp {
         let Some(doc_text) = index.get_document_text(&file_path) else {
             return Ok(None);
         };
+
+        // Names defined elsewhere in the project: env variables, services,
+        // Doctrine fields, ActiveRecord columns and relations, RBAC items.
+        if let Some(found) = resolve_at(index, &file_path, &doc_text, pos.line, pos.character)
+            && !found.candidates.is_empty()
+        {
+            let edit_range = to_lsp_range(&found.range);
+            let prefix = found.prefix.to_ascii_lowercase();
+            let items: Vec<CompletionItem> = found
+                .candidates
+                .iter()
+                .filter(|c| c.label.to_ascii_lowercase().starts_with(&prefix))
+                .map(|c| CompletionItem {
+                    label: c.label.clone(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some(if c.detail.is_empty() {
+                        found.what.to_string()
+                    } else {
+                        format!("{} · {}", found.what, c.detail)
+                    }),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range: edit_range,
+                        new_text: c.label.clone(),
+                    })),
+                    ..Default::default()
+                })
+                .collect();
+            if !items.is_empty() {
+                return Ok(Some(CompletionResponse::Array(items)));
+            }
+        }
 
         let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
@@ -1002,6 +1088,31 @@ impl LanguageServer for PhpPilotLsp {
             return Ok(None);
         };
 
+        if let Some(found) = resolve_at(index, &file_path, &doc_text, pos.line, pos.character)
+            && !found.targets.is_empty()
+        {
+            let locations: Vec<Location> = found
+                .targets
+                .iter()
+                .filter_map(|t| {
+                    let position = Position {
+                        line: t.line,
+                        character: t.character,
+                    };
+                    Some(Location {
+                        uri: Url::from_file_path(&t.file).ok()?,
+                        range: Range {
+                            start: position,
+                            end: position,
+                        },
+                    })
+                })
+                .collect();
+            if !locations.is_empty() {
+                return Ok(Some(GotoDefinitionResponse::Array(locations)));
+            }
+        }
+
         let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
         // 0. Symfony calls across PHP, Twig, and YAML (`#[Route]`, Twig templates, translations, `%param%`)
@@ -1335,6 +1446,18 @@ impl LanguageServer for PhpPilotLsp {
             return Ok(None);
         };
 
+        if let Some(found) = resolve_at(index, &file_path, &doc_text, pos.line, pos.character)
+            && let Some(markdown) = found.hover.clone()
+        {
+            return Ok(Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: markdown,
+                }),
+                range: Some(to_lsp_range(&found.range)),
+            }));
+        }
+
         // 1. Yii alias hover (`'@app/...'`)
         if let Some(str_lit) = string_literal_at_cursor(&doc_text, pos.line, pos.character)
             && str_lit.value.starts_with('@')
@@ -1586,6 +1709,217 @@ impl LanguageServer for PhpPilotLsp {
         } else {
             Ok(Some(actions))
         }
+    }
+
+    async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        let pos = params.text_document_position.position;
+        let Ok(file_path) = params
+            .text_document_position
+            .text_document
+            .uri
+            .to_file_path()
+        else {
+            return Ok(None);
+        };
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+        let Some((kind, name, _)) =
+            symbol_at(index, &file_path, &doc_text, pos.line, pos.character)
+        else {
+            return Ok(None);
+        };
+        let locations: Vec<Location> =
+            references_to(index, kind, &name, params.context.include_declaration)
+                .iter()
+                .filter_map(|u| {
+                    Some(Location {
+                        uri: Url::from_file_path(&u.file).ok()?,
+                        range: to_lsp_range(&u.range),
+                    })
+                })
+                .collect();
+        Ok((!locations.is_empty()).then_some(locations))
+    }
+
+    async fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>> {
+        let Ok(file_path) = params.text_document.uri.to_file_path() else {
+            return Ok(None);
+        };
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+        Ok(symbol_at(
+            index,
+            &file_path,
+            &doc_text,
+            params.position.line,
+            params.position.character,
+        )
+        .filter(|(kind, _, _)| kind.renameable())
+        .map(
+            |(_, name, range)| PrepareRenameResponse::RangeWithPlaceholder {
+                range: to_lsp_range(&range),
+                placeholder: name,
+            },
+        ))
+    }
+
+    async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        let pos = params.text_document_position.position;
+        let Ok(file_path) = params
+            .text_document_position
+            .text_document
+            .uri
+            .to_file_path()
+        else {
+            return Ok(None);
+        };
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+        let Some((kind, name, _)) =
+            symbol_at(index, &file_path, &doc_text, pos.line, pos.character)
+        else {
+            return Ok(None);
+        };
+        if !kind.renameable() {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "PHPPilot cannot rename a {}",
+                kind.label()
+            )));
+        }
+        if !is_valid_route_name(&params.new_name) {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                "A route name may contain letters, digits and _ . - / :",
+            ));
+        }
+        // Ranges come from a fresh scan: a stale range would corrupt a file.
+        index.invalidate_project_caches();
+        if definition_sites(index, kind, &name).is_empty() {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "The definition of route '{name}' was not found, so it is not renamed"
+            )));
+        }
+        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
+            std::collections::HashMap::new();
+        for usage in references_to(index, kind, &name, true) {
+            if let Ok(uri) = Url::from_file_path(&usage.file) {
+                changes.entry(uri).or_default().push(TextEdit {
+                    range: to_lsp_range(&usage.range),
+                    new_text: params.new_name.clone(),
+                });
+            }
+        }
+        Ok(Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }))
+    }
+
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
+        let Ok(file_path) = params.text_document.uri.to_file_path() else {
+            return Ok(None);
+        };
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let routes: Vec<(UsageKind, String)> = match index.framework {
+            Some(PhpFramework::Symfony) => index
+                .symfony_routes()
+                .into_iter()
+                .filter(|r| r.file_path == file_path)
+                .map(|r| (UsageKind::SymfonyRoute, r.name))
+                .collect(),
+            Some(PhpFramework::Yii3) => index
+                .yii3_routes()
+                .into_iter()
+                .filter(|r| r.file_path == file_path)
+                .map(|r| (UsageKind::Yii3Route, r.name))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut lenses = Vec::new();
+        for (kind, name) in routes {
+            let count = references_to(index, kind, &name, false).len();
+            for site in definition_sites(index, kind, &name) {
+                if site.file != file_path {
+                    continue;
+                }
+                let title = match count {
+                    0 => format!("route '{name}': no references"),
+                    1 => format!("route '{name}': 1 reference"),
+                    n => format!("route '{name}': {n} references"),
+                };
+                lenses.push(CodeLens {
+                    range: to_lsp_range(&site.range),
+                    command: Some(Command {
+                        title,
+                        command: String::new(),
+                        arguments: None,
+                    }),
+                    data: None,
+                });
+            }
+        }
+        Ok((!lenses.is_empty()).then_some(lenses))
+    }
+
+    #[allow(deprecated)]
+    async fn document_symbol(
+        &self,
+        params: DocumentSymbolParams,
+    ) -> Result<Option<DocumentSymbolResponse>> {
+        let uri = params.text_document.uri;
+        let Ok(file_path) = uri.to_file_path() else {
+            return Ok(None);
+        };
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(doc_text) = index.get_document_text(&file_path) else {
+            return Ok(None);
+        };
+        let symbols: Vec<SymbolInformation> = document_outline(index, &file_path, &doc_text)
+            .into_iter()
+            .map(|item| SymbolInformation {
+                name: if item.detail.is_empty() {
+                    item.name
+                } else {
+                    format!("{} ({})", item.name, item.detail)
+                },
+                kind: match item.kind {
+                    OutlineKind::Route => SymbolKind::EVENT,
+                    OutlineKind::TwigBlock => SymbolKind::NAMESPACE,
+                    OutlineKind::TwigMacro => SymbolKind::FUNCTION,
+                },
+                tags: None,
+                deprecated: None,
+                location: Location {
+                    uri: uri.clone(),
+                    range: to_lsp_range(&item.range),
+                },
+                container_name: None,
+            })
+            .collect();
+        Ok((!symbols.is_empty()).then_some(DocumentSymbolResponse::Flat(symbols)))
     }
 
     async fn execute_command(

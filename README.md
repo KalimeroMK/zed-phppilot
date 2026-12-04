@@ -1,8 +1,25 @@
 # PHPPilot for Zed
 
-PHP, **Yii2**, **Yii3**, **Symfony**, and **Laravel** framework intelligence, static MCP context server, Codeception & container task runner, Xdebug configuration generator, and zero-config project bootstrapper for [Zed](https://zed.dev/) — written entirely in Rust.
+Framework intelligence for **Yii2**, **Yii3** and **Symfony** in [Zed](https://zed.dev/): navigation, completion, find references, rename and diagnostics for routes, views, translations, services, Doctrine and ActiveRecord. It also ships an MCP context server for the agent (with a static fallback for **Laravel**), a project bootstrapper, container-aware tasks and Xdebug configurations. Written in Rust.
 
 Designed for both local development and **Zed Remote Development** (`zed ssh://user@host/path/to/project`), where the UI runs on your Mac and `phppilot` runs directly next to the code on the remote server.
+
+**Status.** Version 0.2.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet and has not been checked in a running Zed; install it as a dev extension (see below).
+
+---
+
+## What it leaves to other extensions
+
+PHPPilot does not repeat what the registry already has. `phppilot setup` adds `php`, and `blade` with a Laravel extension or `twig` depending on the framework, to `auto_install_extensions`; the rest are worth installing yourself when the project uses the tool:
+
+| Need | Extension |
+|---|---|
+| PHP language server, Xdebug adapter, PHPUnit / Pest gutter icons | `php` (Intelephense) |
+| Laravel, Blade, Livewire | `laravel` or `laravel-official`, `blade` |
+| Twig syntax, completion, inlay hints | `twig` (Twiggy language server) |
+| PHPCS, PHPMD, Psalm, Mago diagnostics | `phpcs`, `phpmd`, `psalm`, `phpmago-lsp` |
+| `composer.json` | `composer-lsp` |
+| Coverage in the gutter | `test-coverage-highlight-lsp` |
 
 ---
 
@@ -42,8 +59,23 @@ Designed for both local development and **Zed Remote Development** (`zed ssh://u
 - **Doctrine Entity ↔ Repository (`#[ORM\Entity(repositoryClass: ...)]`)**: bidirectional Go to Definition between Entity and Repository classes.
 - **Console Commands (`#[AsCommand(name: 'app:sync')]`)**: indexed for LSP `workspace/symbol` navigation.
 
-### 5. MCP Context Server for Zed Agent & Claude Code (`G5`)
-8 static-first MCP tools over stdio (`phppilot mcp`). Output is compact JSON with paths relative to the project root. List tools return `{total, offset, returned, items}` and take `limit` (default 50, max 500) and `offset`; `schema` and `models` return a summary with counts on a large project until you pass `table` or `name`.
+### 5. Find References, Rename, Code Lens and Outline
+- **Find references** for Symfony routes, templates, translation keys and container parameters, Yii3 routes and `Yii::t()` messages, across PHP, Twig and YAML. It works from a usage and from the route's own definition.
+- **Rename** for Symfony and Yii3 route names: the definition and every usage change in one edit. Templates and translation keys are not renamed (a template is renamed by moving its file; a key lives in one catalogue per locale).
+- **Code lens** above each route definition with its reference count.
+- **Outline** (document symbols): the routes a controller or route file defines, and Twig `block` and `macro` names.
+
+### 6. Names Defined Elsewhere in the Project
+Completion, go to definition and hover for string literals that name something the project defines:
+- **Environment variables** in `%env(NAME)%` / `%env(resolve:NAME)%` (YAML and PHP attributes), `$_ENV['NAME']`, `$_SERVER['NAME']` and `getenv('NAME')`, from `.env`, `.env.local`, `.env.dist`, `.env.example`, `.env.dev`, `.env.test`, `.env.prod`, `.env.docker`. Only names are indexed, never values. A `%env()%` name that no dotenv file defines gets a hint (`phppilot.undefined_env`). Laravel's `env()` is left to the Laravel extensions.
+- **Symfony services**: `'@service.id'` and class names in the YAML config (service keys, `class:` values, autowired classes through the PSR-4 map), and `#[Autowire(service: '…')]` / `#[Autowire(param: '…')]` in PHP.
+- **Doctrine fields**: array keys in `findBy([...])`, `findOneBy([...])` and `count([...])`, `alias.field` in QueryBuilder strings inside a repository, and `mappedBy:` / `inversedBy:`. The entity comes from the repository class, the variable's declared `…Repository` type, or `getRepository(X::class)`.
+- **Yii ActiveRecord** (Yii2 and Yii3): columns in `where`, `andWhere`, `orderBy`, `select`, `findOne`, … on `Model::find()` / `Model::query()` chains, relations in `with` / `joinWith`, and attribute names in the model's `rules()`.
+- **Yii2 RBAC**: `can('…')` and `'roles' => [...]`, from `createPermission()` / `createRole()` calls and `rbac/items.php`.
+- **Yii3 params**: `$params['…']`, from the top-level keys of `config/**/params*.php`.
+
+### 7. MCP Context Server for Zed Agent & Claude Code (`G5`)
+11 MCP tools over stdio (`phppilot mcp`). Output is compact JSON with paths relative to the project root. List tools return `{total, offset, returned, items}` and take `limit` (default 50, max 500) and `offset`; `schema` and `models` return a summary with counts on a large project until you pass `table` or `name`.
 - `routes` — unified route table across Yii3, Yii2, Symfony, and Laravel (with opt-in `runtime: true` console mode). The static Laravel table reads the project's own route files, including `Route::resource` / `apiResource` / `match`; routes registered by vendor packages only appear with `runtime: true`.
 - `schema` — database tables and columns parsed from Doctrine, Yii2, Yii3, and Laravel migrations, applied in file-name order (`dropColumn` and `renameColumn` are followed; indexes and foreign keys are not listed as columns). A table that has a mapped entity or model but no migration is built from the entity's columns.
 - `models` — ActiveRecord, Doctrine ORM Entities, and Laravel Eloquent models with columns and relations.
@@ -52,8 +84,11 @@ Designed for both local development and **Zed Remote Development** (`zed ssh://u
 - `commands` — console commands (`#[AsCommand]`, Laravel `$signature`, Yii commands).
 - `quality` — executes and parses JSON output from `phpstan`, `psalm`, `phpcs`, `pint`, and `php-cs-fixer` in check-only mode. Takes `paths` and `tools`; each tool is killed after `PHPPILOT_TOOL_TIMEOUT_SECS` (default 300). See *Host or container* below for where the tools run.
 - `branch_review` — `git diff` against a base branch plus `quality` on all modified PHP files.
+- `services` — Symfony services from the YAML config, and event listeners, event subscribers and Messenger handlers declared in `src/`.
+- `tests` — runs Pest, PHPUnit or Codeception for one file, one test (`path`, `filter`) or the whole suite, and returns pass/fail, the result lines and the end of the output.
+- `logs` — the last lines of the newest application log (`var/log`, `storage/logs`, `runtime/logs`), optionally only lines containing a text such as `ERROR`.
 
-### 6. Codeception, Container Tasks, and Xdebug Configuration (`G6`, `G7`, `G8`)
+### 8. Codeception, Container Tasks, and Xdebug Configuration (`G6`, `G7`, `G8`)
 - **`.zed/tasks.json`**: generates Codeception (`codecept test $ZED_SYMBOL`, per-suite tasks from `tests/*.suite.yml`), Pest, PHPUnit, Pint, PHP-CS-Fixer, PHPStan, Psalm, framework console, and Composer tasks — automatically wrapped for **Laravel Sail** (`./vendor/bin/sail`), **DDEV** (`ddev exec`), **Lando** (`lando`), or **Docker Compose** (`docker compose exec <service>`). Sail is used only when a compose file defines its `laravel.test` service; the `laravel/sail` package alone, which every Laravel skeleton requires, is not enough.
 - **Running a Cest test**: the run icon in the gutter comes from the `php` extension's `runnables.scm`, which matches classes named `*Test`, and another extension cannot add queries to the PHP language. For `*Cest` classes PHPPilot offers two code actions instead, with the cursor in a test method: *Run Codeception test `LoginCest::tryToLogin`* and *Run all Codeception tests in `LoginCest`*. The result arrives as a notification and the full output goes to the language server log.
 - **`.zed/debug.json`**: generates Zed `Xdebug` scenarios with `pathMappings` for Sail (`"/var/www/html": "$ZED_WORKTREE_ROOT"`), Docker Compose (auto-detecting the container mount path from `volumes:`), DDEV, and Lando, while preserving any scenario edited by the user.
@@ -61,6 +96,15 @@ Designed for both local development and **Zed Remote Development** (`zed ssh://u
 ---
 
 ## Installation & Usage
+
+### Install the extension
+
+Until the extension is in the registry, install it from a clone:
+
+1. `git clone https://github.com/KalimeroMK/zed-phppilot.git`
+2. In Zed run `zed: install dev extension` and pick the `extension/` directory.
+
+On first use the extension downloads the `phppilot` binary for the platform from the [latest release](https://github.com/KalimeroMK/zed-phppilot/releases/latest) (Linux x86_64 and aarch64, macOS Apple Silicon and Intel, Windows x86_64). In a remote project the binary is downloaded on the server. A `phppilot` on `PATH`, or `lsp.phppilot.binary.path` in the settings, is used instead when present.
 
 ### Build from Source
 ```bash
@@ -99,8 +143,20 @@ claude mcp add phppilot -- /path/to/phppilot mcp --project /path/to/php-project
 [phppilot]
 submodule = "extensions/phppilot"
 path = "extension"
-version = "0.1.1"
+version = "0.2.0"
 ```
+
+---
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The tests under `server/tests/` drive `phppilot lsp` and `phppilot mcp` over stdio against the fixture projects in `server/tests/fixtures/`. `p7_regressions.rs` holds one test per defect found on a real application, and `p8_features.rs` covers references, rename, outline and the string-literal resolvers. `PLAN.md` records the design, the verified facts about Zed's extension API, and what is still open.
 
 ---
 

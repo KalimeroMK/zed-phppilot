@@ -1,4 +1,9 @@
 use crate::framework::detect::{PhpFramework, detect_php_framework};
+use crate::framework::extra_index::{
+    Entry, index_env_keys, index_symfony_handlers, index_symfony_services, index_yii2_rbac_items,
+    index_yii3_params,
+};
+use crate::framework::laravel::{index_all_migration_tables, index_all_project_models};
 use crate::framework::symfony::{
     DoctrineEntityRepoPair, SymfonyConsoleCommand, SymfonyParameter, SymfonyRoute,
     SymfonyTranslationEntry, index_doctrine_entity_repositories, index_symfony_commands,
@@ -15,6 +20,7 @@ use crate::framework::yii3::{
     Yii3DiBinding, Yii3Route, discover_yii3_route_files, index_yii3_di_bindings,
     parse_yii3_routes_from_str,
 };
+use crate::usages::{Usage, collect_usages};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +46,13 @@ pub struct ProjectIndex {
     symfony_params_cache: Option<BTreeMap<String, SymfonyParameter>>,
     doctrine_pairs_cache: Option<Vec<DoctrineEntityRepoPair>>,
     symfony_commands_cache: Option<Vec<SymfonyConsoleCommand>>,
+    env_keys_cache: Option<Vec<Entry>>,
+    services_cache: Option<Vec<Entry>>,
+    handlers_cache: Option<Vec<Entry>>,
+    rbac_cache: Option<Vec<Entry>>,
+    yii3_params_cache: Option<Vec<Entry>>,
+    all_models_cache: Option<Vec<ActiveRecordModelInfo>>,
+    usages_cache: Option<Vec<Usage>>,
 }
 
 impl ProjectIndex {
@@ -62,6 +75,13 @@ impl ProjectIndex {
             symfony_params_cache: None,
             doctrine_pairs_cache: None,
             symfony_commands_cache: None,
+            env_keys_cache: None,
+            services_cache: None,
+            handlers_cache: None,
+            rbac_cache: None,
+            yii3_params_cache: None,
+            all_models_cache: None,
+            usages_cache: None,
         }
     }
 
@@ -78,6 +98,13 @@ impl ProjectIndex {
         self.symfony_params_cache = None;
         self.doctrine_pairs_cache = None;
         self.symfony_commands_cache = None;
+        self.env_keys_cache = None;
+        self.services_cache = None;
+        self.handlers_cache = None;
+        self.rbac_cache = None;
+        self.yii3_params_cache = None;
+        self.all_models_cache = None;
+        self.usages_cache = None;
     }
 
     /// Records the unsaved text of a buffer. The project-wide caches are built
@@ -256,5 +283,83 @@ impl ProjectIndex {
         let commands = index_symfony_commands(&self.root);
         self.symfony_commands_cache = Some(commands.clone());
         commands
+    }
+    pub fn env_keys(&mut self) -> Vec<Entry> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.env_keys_cache {
+            return cached.clone();
+        }
+        let built = index_env_keys(&self.root);
+        self.env_keys_cache = Some(built.clone());
+        built
+    }
+
+    pub fn symfony_services(&mut self) -> Vec<Entry> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.services_cache {
+            return cached.clone();
+        }
+        let built = index_symfony_services(&self.root);
+        self.services_cache = Some(built.clone());
+        built
+    }
+
+    pub fn symfony_handlers(&mut self) -> Vec<Entry> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.handlers_cache {
+            return cached.clone();
+        }
+        let built = index_symfony_handlers(&self.root);
+        self.handlers_cache = Some(built.clone());
+        built
+    }
+
+    pub fn yii2_rbac_items(&mut self) -> Vec<Entry> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.rbac_cache {
+            return cached.clone();
+        }
+        let built = index_yii2_rbac_items(&self.root);
+        self.rbac_cache = Some(built.clone());
+        built
+    }
+
+    pub fn yii3_params(&mut self) -> Vec<Entry> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.yii3_params_cache {
+            return cached.clone();
+        }
+        let built = index_yii3_params(&self.root);
+        self.yii3_params_cache = Some(built.clone());
+        built
+    }
+
+    /// Every model class of the project (ActiveRecord, Doctrine entity,
+    /// Eloquent) with its columns and relations.
+    pub fn all_models(&mut self) -> Vec<ActiveRecordModelInfo> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.all_models_cache {
+            return cached.clone();
+        }
+        let tables = index_all_migration_tables(&self.root);
+        let built = index_all_project_models(&self.root, &tables);
+        self.all_models_cache = Some(built.clone());
+        built
+    }
+
+    /// Every place the project refers to a route, template, translation key
+    /// or container parameter by name.
+    pub fn usages(&mut self) -> Vec<Usage> {
+        self.expire_stale_caches();
+        if let Some(cached) = &self.usages_cache {
+            return cached.clone();
+        }
+        let built = collect_usages(self);
+        self.usages_cache = Some(built.clone());
+        built
+    }
+
+    pub fn open_buffer_paths(&self) -> Vec<PathBuf> {
+        self.open_buffers.keys().cloned().collect()
     }
 }

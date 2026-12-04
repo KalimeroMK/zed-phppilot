@@ -1,3 +1,4 @@
+use crate::devtools::{read_log, run_tests};
 use crate::exec::{ExecTarget, container_project_root, exec_target, project_command};
 use crate::framework::detect::PhpFramework;
 use crate::framework::laravel::{
@@ -411,6 +412,42 @@ pub fn mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "services",
+            "description": "Symfony services defined in the YAML config, and the event listeners, event subscribers and Messenger handlers declared in src/. Classes registered only by autowiring a `resource` directory are not listed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["service", "listener", "subscriber", "handler"], "description": "Only this kind" },
+                    "filter": { "type": "string", "description": "Substring of the id, class, event or message" },
+                    "limit": limit,
+                    "offset": offset
+                }
+            }
+        },
+        {
+            "name": "tests",
+            "description": "Runs the project's test runner (Pest, PHPUnit or Codeception) and returns pass/fail, the result lines and the end of the output. Pass `path` and `filter` to run one file or one test; without them the whole suite runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Test file or directory, relative to the project root" },
+                    "filter": { "type": "string", "description": "Test method or description" }
+                }
+            }
+        },
+        {
+            "name": "logs",
+            "description": "The last lines of the newest application log (var/log, storage/logs, runtime/logs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lines": { "type": "integer", "description": "How many lines (default 40, max 400)" },
+                    "contains": { "type": "string", "description": "Keep only lines containing this text, e.g. ERROR" },
+                    "file": { "type": "string", "description": "A log file name instead of the newest one" }
+                }
+            }
+        },
+        {
             "name": "branch_review",
             "description": "Git diff against a base branch plus quality findings on the changed PHP files.",
             "inputSchema": {
@@ -589,6 +626,47 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                         only
                     )))
                 }
+                "services" => {
+                    let filter = lower_arg(&args, "filter");
+                    let kind = lower_arg(&args, "kind");
+                    let mut entries: Vec<Value> = Vec::new();
+                    if kind.as_deref().is_none_or(|k| k == "service") {
+                        for s in index.symfony_services() {
+                            entries.push(json!({
+                                "kind": "service", "id": s.name, "class": s.detail,
+                                "file": s.file, "line": s.line + 1
+                            }));
+                        }
+                    }
+                    if kind.as_deref().is_none_or(|k| k != "service") {
+                        for h in index.symfony_handlers() {
+                            let (what, class) =
+                                h.detail.rsplit_once(' ').unwrap_or((&h.detail, ""));
+                            if kind.as_deref().is_some_and(|k| !what.contains(k)) {
+                                continue;
+                            }
+                            entries.push(json!({
+                                "kind": what, "handles": h.name, "class": class,
+                                "file": h.file, "line": h.line + 1
+                            }));
+                        }
+                    }
+                    if let Some(f) = filter {
+                        entries.retain(|e| e.to_string().to_ascii_lowercase().contains(&f));
+                    }
+                    Ok(paginate(Value::Array(entries), &args))
+                }
+                "tests" => {
+                    let path = args.get("path").and_then(|v| v.as_str());
+                    let filter = args.get("filter").and_then(|v| v.as_str());
+                    run_tests(&index.root, path, filter).map(|r| json!(r))
+                }
+                "logs" => {
+                    let file = args.get("file").and_then(|v| v.as_str());
+                    let contains = args.get("contains").and_then(|v| v.as_str());
+                    let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+                    read_log(&index.root, file, contains, lines).map(|r| json!(r))
+                }
                 "branch_review" => {
                     let base = args.get("base").and_then(|v| v.as_str());
                     Ok(json!(run_branch_review(&index.root, base)))
@@ -622,13 +700,25 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                         })
                     })
                 }
-                Err(msg) => id.map(|id| {
+                // An unknown tool is a protocol error; a tool that ran and
+                // failed reports that as its result, so the agent can read why.
+                Err(msg) if msg.starts_with("Unknown tool") => id.map(|id| {
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": {
                             "code": -32601,
                             "message": msg
+                        }
+                    })
+                }),
+                Err(msg) => id.map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": msg }],
+                            "isError": true
                         }
                     })
                 }),
