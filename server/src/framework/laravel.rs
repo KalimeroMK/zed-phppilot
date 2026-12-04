@@ -367,7 +367,14 @@ pub fn index_all_project_models(
         };
         let is_eloquent = source.contains("extends Model")
             || source.contains("extends Authenticatable")
-            || source.contains("Illuminate\\Database\\Eloquent\\Model");
+            || source.contains("extends Core")
+            || source.contains("extends BaseModel")
+            || source.contains("Illuminate\\Database\\Eloquent\\Model")
+            || path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|d| d == "Models" || d == "Model");
         let is_doctrine = source.contains("ORM\\Entity")
             || source.contains("#[Entity")
             || source.contains("ORM\\Column");
@@ -409,6 +416,62 @@ fn parse_eloquent_or_doctrine_model(
     let class_name = class_node
         .child_by_field_name("name")
         .map(|n| source[n.byte_range()].trim().to_string())?;
+    if class_name.ends_with("Test") {
+        return None;
+    }
+
+    let in_models_dir = file_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|d| d == "Models" || d == "Model")
+        && !file_path.to_string_lossy().contains("Tests");
+
+    let is_actual_model_or_entity = {
+        let mut cursor = class_node.walk();
+        let has_model_base = class_node
+            .children(&mut cursor)
+            .find(|c| c.kind() == "base_clause")
+            .is_some_and(|base| {
+                let base_text = source[base.byte_range()].trim();
+                let parent = base_text
+                    .strip_prefix("extends")
+                    .unwrap_or(base_text)
+                    .trim()
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("");
+                if parent == "TestCase" {
+                    return false;
+                }
+                in_models_dir
+                    || matches!(
+                        parent,
+                        "Model"
+                            | "Authenticatable"
+                            | "BaseModel"
+                            | "Core"
+                            | "Pivot"
+                            | "MorphPivot"
+                            | "ActiveRecord"
+                    )
+            });
+
+        let mut cursor2 = class_node.walk();
+        let has_entity_attr = class_node
+            .children(&mut cursor2)
+            .filter(|c| c.kind() == "attribute_list")
+            .any(|attr_list| {
+                let t = &source[attr_list.byte_range()];
+                t.contains("Entity")
+            });
+
+        has_model_base || has_entity_attr
+    };
+
+    if !is_actual_model_or_entity {
+        return None;
+    }
     let fqn = if namespace.is_empty() {
         class_name.clone()
     } else {
