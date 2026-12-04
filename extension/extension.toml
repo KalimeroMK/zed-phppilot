@@ -17,4 +17,3 @@ language_ids = { PHP = "php", Blade = "blade", Twig = "twig", YAML = "yaml" }
 
 [context_servers.phppilot]
 name = "PHPPilot"
-sega startuvajgo 
