@@ -300,7 +300,7 @@ fn extract_laravel_action(rest: &str) -> Option<String> {
 pub fn index_all_migration_tables(project_root: &Path) -> HashMap<String, Vec<ColumnInfo>> {
     let mut tables = crate::framework::yii_common::index_migration_tables(project_root);
 
-    for entry in WalkDir::new(project_root)
+    let mut files: Vec<PathBuf> = WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -309,16 +309,24 @@ pub fn index_all_migration_tables(project_root: &Path) -> HashMap<String, Vec<Co
                 || !should_skip_dir(e.file_name().to_str().unwrap_or(""))
         })
         .flatten()
-    {
-        let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("php") {
-            continue;
-        }
+        .map(|e| e.into_path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("php"))
+        .collect();
+    // Migrations apply in file-name order (the timestamp prefix); a later
+    // `dropColumn` or `renameColumn` must see the columns created before it.
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+
+    for path in &files {
         let Ok(source) = fs::read_to_string(path) else {
             continue;
         };
         if source.contains("Schema::create") || source.contains("Schema::table") {
-            parse_laravel_schema_blocks(&source, path, &mut tables);
+            // `down()` undoes the migration; reading it would drop the very
+            // columns `up()` adds.
+            let up_only = source
+                .find("function down(")
+                .map_or(source.as_str(), |pos| &source[..pos]);
+            parse_laravel_schema_blocks(up_only, path, &mut tables);
         }
         if source.contains("CREATE TABLE") {
             parse_doctrine_sql_create_table(&source, path, &mut tables);
@@ -355,6 +363,64 @@ fn parse_laravel_schema_blocks(
                             let line_no = (idx + 1 + sub_offset) as u32;
 
                             match method {
+                                // Indexes, keys and table options are not columns.
+                                "index"
+                                | "unique"
+                                | "primary"
+                                | "foreign"
+                                | "fullText"
+                                | "spatialIndex"
+                                | "rawIndex"
+                                | "dropIndex"
+                                | "dropUnique"
+                                | "dropPrimary"
+                                | "dropForeign"
+                                | "dropFullText"
+                                | "dropSpatialIndex"
+                                | "dropConstrainedForeignId"
+                                | "renameIndex"
+                                | "comment"
+                                | "engine"
+                                | "charset"
+                                | "collation"
+                                | "after"
+                                | "dropTimestamps"
+                                | "dropSoftDeletes"
+                                | "dropRememberToken"
+                                | "dropMorphs" => {}
+                                "dropColumn" => {
+                                    let dropped = quoted_strings(args_part);
+                                    cols.retain(|c| !dropped.contains(&c.name));
+                                }
+                                "renameColumn" => {
+                                    if let [from, to, ..] = quoted_strings(args_part).as_slice()
+                                        && let Some(col) = cols.iter_mut().find(|c| &c.name == from)
+                                    {
+                                        col.name = to.clone();
+                                    }
+                                }
+                                "morphs" | "nullableMorphs" | "uuidMorphs"
+                                | "nullableUuidMorphs" | "ulidMorphs" | "nullableUlidMorphs" => {
+                                    if let Some((base, _)) = first_quoted_str(args_part) {
+                                        let nullable = method.starts_with("nullable");
+                                        push_unique_col(
+                                            cols,
+                                            &format!("{base}_type"),
+                                            "string",
+                                            nullable,
+                                            file_path,
+                                            line_no,
+                                        );
+                                        push_unique_col(
+                                            cols,
+                                            &format!("{base}_id"),
+                                            "bigint unsigned",
+                                            nullable,
+                                            file_path,
+                                            line_no,
+                                        );
+                                    }
+                                }
                                 "id" => push_unique_col(
                                     cols,
                                     "id",
@@ -464,6 +530,33 @@ fn parse_doctrine_sql_create_table(
                 }
             }
         }
+    }
+}
+
+/// Every quoted string up to the end of the call's argument list.
+fn quoted_strings(args_part: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = args_part.split(");").next().unwrap_or(args_part);
+    while let Some((value, consumed)) = first_quoted_str(rest) {
+        out.push(value);
+        rest = &rest[consumed..];
+    }
+    out
+}
+
+/// Tables that have a model with mapped columns but no migration, such as a
+/// Symfony project that builds its schema from the Doctrine entities.
+pub fn add_tables_from_models(
+    tables: &mut HashMap<String, Vec<ColumnInfo>>,
+    models: &[ActiveRecordModelInfo],
+) {
+    for model in models {
+        if model.table_name.is_empty() || model.columns.is_empty() {
+            continue;
+        }
+        tables
+            .entry(model.table_name.clone())
+            .or_insert_with(|| model.columns.clone());
     }
 }
 

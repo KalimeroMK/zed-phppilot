@@ -1,7 +1,8 @@
+use crate::exec::{ExecTarget, container_project_root, exec_target, project_command};
 use crate::framework::detect::PhpFramework;
 use crate::framework::laravel::{
-    index_all_config_entries, index_all_console_commands, index_all_migration_tables,
-    index_all_project_models, index_laravel_routes,
+    add_tables_from_models, index_all_config_entries, index_all_console_commands,
+    index_all_migration_tables, index_all_project_models, index_laravel_routes,
 };
 use crate::framework::yii_common::should_skip_dir;
 use crate::index::ProjectIndex;
@@ -14,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,9 +92,7 @@ pub fn collect_unified_routes(index: &mut ProjectIndex, runtime: bool) -> Vec<Un
 fn try_runtime_routes(root: &Path, framework: Option<PhpFramework>) -> Option<Vec<UnifiedRoute>> {
     match framework {
         Some(PhpFramework::Laravel) => {
-            let mut cmd = Command::new("php");
-            cmd.current_dir(root)
-                .args(["artisan", "route:list", "--json"]);
+            let cmd = project_command(root, "php", &["artisan", "route:list", "--json"]);
             let output = run_with_timeout(cmd, tool_timeout()).ok()?;
             if !output.status.success() {
                 return None;
@@ -123,9 +121,11 @@ fn try_runtime_routes(root: &Path, framework: Option<PhpFramework>) -> Option<Ve
             Some(routes)
         }
         Some(PhpFramework::Symfony) => {
-            let mut cmd = Command::new("php");
-            cmd.current_dir(root)
-                .args(["bin/console", "debug:router", "--format=json"]);
+            let cmd = project_command(
+                root,
+                "php",
+                &["bin/console", "debug:router", "--format=json"],
+            );
             let output = run_with_timeout(cmd, tool_timeout()).ok()?;
             if !output.status.success() {
                 return None;
@@ -483,6 +483,8 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                 "schema" => {
                     let filter = lower_arg(&args, "table");
                     let mut tables = index_all_migration_tables(&index.root);
+                    let models = index_all_project_models(&index.root, &tables);
+                    add_tables_from_models(&mut tables, &models);
                     let detail = filter.is_some() || tables.len() <= SUMMARY_THRESHOLD;
                     if let Some(f) = filter {
                         tables.retain(|k, _| k.to_ascii_lowercase().contains(&f));
@@ -599,6 +601,11 @@ pub fn handle_mcp_request(req: &Value, index: &mut ProjectIndex) -> Option<Value
                     // Compact JSON with project-relative paths: the reader is
                     // an agent, and every byte here is context it pays for.
                     relativize_paths(&mut val, &index.root);
+                    // Tools that ran in the container report container paths.
+                    if let ExecTarget::Container(kind) = exec_target(&index.root) {
+                        let mounted_at = container_project_root(&index.root, kind);
+                        relativize_paths(&mut val, Path::new(&mounted_at));
+                    }
                     let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
                     id.map(|id| {
                         json!({

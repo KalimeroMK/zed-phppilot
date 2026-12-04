@@ -1,3 +1,4 @@
+use crate::exec::project_command;
 use crate::framework::detect::{PhpFramework, detect_php_framework};
 use crate::framework::symfony::{
     SymfonyCallAtCursor, detect_symfony_call_at_cursor, find_all_symfony_references_in_document,
@@ -18,10 +19,12 @@ use crate::framework::yii3::{
     list_yii3_views, resolve_yii3_view_candidates,
 };
 use crate::index::ProjectIndex;
+use crate::quality::{run_with_timeout, tool_timeout};
 use crate::setup::{
     SetupOptions, looks_like_remote_host, needs_setup_prompt, portable_binary_command,
     record_declined_setup, resolve_user_settings_path, run_setup,
 };
+use crate::tasks::cest_target_at_line;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
@@ -31,6 +34,49 @@ use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
+
+pub const RUN_CODECEPTION_COMMAND: &str = "phppilot.runCodeception";
+
+/// The lines of a Codeception run worth showing in a notification: the
+/// result line (`OK (1 test, 2 assertions)` / `Tests: 3, Failures: 1`) and
+/// the first failure headings.
+pub fn summarize_codecept_output(output: &str) -> String {
+    let mut picked: Vec<&str> = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let is_result = line.starts_with("OK (")
+            || line.starts_with("Tests:")
+            || line.starts_with("FAILURES!")
+            || line.starts_with("ERRORS!");
+        let is_failure_heading = line
+            .split_once(") ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if (is_result || is_failure_heading) && picked.len() < 6 {
+            picked.push(line);
+        }
+    }
+    if picked.is_empty() {
+        // No result line: Codeception stopped before running (missing
+        // `codecept build`, bad config). Show its error, not the usage text.
+        let error_lines: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("run [")
+                    && !l.starts_with("Codeception PHP Testing Framework")
+                    && !l.starts_with("Powered by")
+            })
+            .take(4)
+            .collect();
+        if error_lines.is_empty() {
+            "no output".to_string()
+        } else {
+            error_lines.join("\n")
+        }
+    } else {
+        picked.join("\n")
+    }
+}
 
 fn to_lsp_range(r: &TextRange) -> Range {
     Range {
@@ -300,6 +346,10 @@ impl LanguageServer for PhpPilotLsp {
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
+                execute_command_provider: Some(ExecuteCommandOptions {
+                    commands: vec![RUN_CODECEPTION_COMMAND.to_string()],
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -1492,11 +1542,116 @@ impl LanguageServer for PhpPilotLsp {
             }
         }
 
+        // Codeception: the `php` extension's gutter icons only match `*Test`
+        // classes, so a Cest method is run from the code action menu instead.
+        let is_cest = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("Cest.php"));
+        if is_cest
+            && index.root.join("vendor/bin/codecept").is_file()
+            && let Some(target) = cest_target_at_line(&doc_text, req_line)
+        {
+            let rel = file_path
+                .strip_prefix(&index.root)
+                .unwrap_or(&file_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut runs = Vec::new();
+            if let Some(method) = &target.method {
+                runs.push((
+                    format!("Run Codeception test {}::{method}", target.class_name),
+                    format!("{rel}:{method}"),
+                ));
+            }
+            runs.push((
+                format!("Run all Codeception tests in {}", target.class_name),
+                rel.clone(),
+            ));
+            for (title, codecept_target) in runs {
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: title.clone(),
+                    command: Some(Command {
+                        title,
+                        command: RUN_CODECEPTION_COMMAND.to_string(),
+                        arguments: Some(vec![json!(codecept_target)]),
+                    }),
+                    ..Default::default()
+                }));
+            }
+        }
+
         if actions.is_empty() {
             Ok(None)
         } else {
             Ok(Some(actions))
         }
+    }
+
+    async fn execute_command(
+        &self,
+        params: ExecuteCommandParams,
+    ) -> Result<Option<serde_json::Value>> {
+        if params.command != RUN_CODECEPTION_COMMAND {
+            return Ok(None);
+        }
+        let Some(target) = params
+            .arguments
+            .first()
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+        else {
+            return Ok(None);
+        };
+        let root = {
+            let guard = self.state.read().await;
+            guard.as_ref().map(|idx| idx.root.clone())
+        };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+
+        self.client
+            .log_message(MessageType::INFO, format!("codecept run {target}"))
+            .await;
+        let run_target = target.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let cmd = project_command(
+                &root,
+                "./vendor/bin/codecept",
+                &["run", &run_target, "--no-colors", "--no-interaction"],
+            );
+            run_with_timeout(cmd, tool_timeout())
+        })
+        .await;
+
+        let (passed, summary, full) = match outcome {
+            Ok(Ok(output)) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                (
+                    output.status.success(),
+                    summarize_codecept_output(&text),
+                    text,
+                )
+            }
+            Ok(Err(reason)) => (false, reason.clone(), reason),
+            Err(join_err) => (false, join_err.to_string(), join_err.to_string()),
+        };
+
+        self.client.log_message(MessageType::LOG, full).await;
+        let (level, verdict) = if passed {
+            (MessageType::INFO, "passed")
+        } else {
+            (MessageType::ERROR, "failed")
+        };
+        self.client
+            .show_message(level, format!("Codeception {verdict}: {target}\n{summary}"))
+            .await;
+        Ok(Some(json!({ "passed": passed, "summary": summary })))
     }
 
     #[allow(deprecated)]

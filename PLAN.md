@@ -632,18 +632,23 @@ Defects found and fixed, each with a test in `server/tests/p7_regressions.rs`:
 | The extension's context server ignored `context_servers.phppilot.command` | It is read first |
 | Linux release linked against the build runner's glibc; `macos-13` runner | musl targets; Intel macOS cross-compiled on `macos-latest` |
 
+Fixed after 0.1.0:
+
+- `quality`, `branch_review`, runtime `routes` and Codeception runs go through the
+  container wrapper from 7.6 when the host has no `php` (`PHPPILOT_EXEC` overrides).
+- `schema` falls back to Doctrine entity columns when a table has no migration.
+- `schema` applies migrations in file-name order, reads only `up()`, follows
+  `dropColumn` / `renameColumn`, and no longer lists indexes and keys as columns.
+- 7.5: `*Cest` classes still get no gutter icon, because an extension cannot add
+  queries to another extension's language. The language server offers "Run Codeception
+  test" code actions instead (`phppilot.runCodeception`), verified over the protocol
+  against yiisoft/yii2-app-basic. `CODECEPTION_RUNNABLES_SCM` in `server/src/tasks.rs`
+  is the query to offer `zed-extensions/php` if gutter icons are wanted.
+
 Still open:
 
-- 7.5: no `runnables.scm` is shipped, and an extension cannot add queries to another
-  extension's language. `*Cest` classes get no gutter icon; a PR to `zed-extensions/php`
-  is the only route.
-- `quality`, `branch_review` and `routes` with `runtime: true` run on the host, not
-  through the container wrapper from 7.6.
-- `schema` is empty for a Symfony project without migrations; it does not read
-  Doctrine entity attributes.
-- `schema` lists index definitions as columns (`col_type: "index"`).
 - The extension reads `~/intelephense/licence.txt` with `std::fs` from WASM, which the
   extension sandbox most likely does not allow. `phppilot setup` writes the key into
   `.zed/settings.json`, which does not depend on it.
-- No release exists yet, so the extension can only start a `phppilot` found on `PATH`
-  or set in `lsp.phppilot.binary`.
+- Nothing has been checked in a real Zed yet: the extension, the setup prompt, the
+  code actions in the editor and the debugger.

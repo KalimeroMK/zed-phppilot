@@ -1,3 +1,4 @@
+use crate::exec::project_command;
 use crate::framework::detect::detect_quality_tools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -290,8 +291,10 @@ fn run_vendor_tool(
     if !local_bin.is_file() {
         return Err(format!("vendor/bin/{bin_name} not installed"));
     }
-    let mut cmd = Command::new(&local_bin);
-    cmd.current_dir(root).args(args).args(extra_paths);
+    let relative_bin = format!("./vendor/bin/{bin_name}");
+    let mut all_args: Vec<&str> = args.to_vec();
+    all_args.extend(extra_paths.iter().map(String::as_str));
+    let cmd = project_command(root, &relative_bin, &all_args);
     let output = run_with_timeout(cmd, tool_timeout())?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if stdout.trim().is_empty() && !output.status.success() {

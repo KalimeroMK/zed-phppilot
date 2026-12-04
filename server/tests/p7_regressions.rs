@@ -198,3 +198,167 @@ fn mcp_pages_results_and_relativizes_paths() {
     assert_eq!(value["items"][0]["file"], "src/A.php");
     assert_eq!(value["items"][1]["file"], "/etc/hosts");
 }
+
+#[test]
+fn migration_indexes_drops_and_renames_are_not_columns() {
+    use phppilot::framework::laravel::index_all_migration_tables;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "database/migrations/2026_01_01_000001_create_carts_table.php",
+        "<?php\nSchema::create('carts', function (Blueprint $table) {\n    $table->id();\n    $table->foreignId('user_id')->nullable();\n    $table->string('session');\n    $table->string('legacy');\n    $table->morphs('owner');\n    $table->index('user_id');\n    $table->unique(['session', 'user_id']);\n    $table->foreign('user_id')->references('id')->on('users');\n    $table->comment('Shopping carts');\n});\n",
+    );
+    write(
+        root,
+        "database/migrations/2026_01_02_000001_alter_carts_table.php",
+        "<?php\nSchema::table('carts', function (Blueprint $table) {\n    $table->dropColumn('legacy');\n    $table->renameColumn('session', 'session_id');\n    $table->index('session_id');\n});\n",
+    );
+
+    let tables = index_all_migration_tables(root);
+    let mut names: Vec<&str> = tables["carts"].iter().map(|c| c.name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["id", "owner_id", "owner_type", "session_id", "user_id"]
+    );
+    let user_id = tables["carts"]
+        .iter()
+        .find(|c| c.name == "user_id")
+        .unwrap();
+    assert_eq!(
+        user_id.col_type, "foreignId",
+        "the index must not replace the column"
+    );
+}
+
+#[test]
+fn schema_falls_back_to_doctrine_entities_without_migrations() {
+    use phppilot::mcp::handle_mcp_request;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "composer.json",
+        r#"{"require": {"symfony/framework-bundle": "^7.0"}}"#,
+    );
+    write(root, "bin/console", "#!/usr/bin/env php\n");
+    write(
+        root,
+        "src/Entity/Post.php",
+        "<?php\nnamespace App\\Entity;\nuse Doctrine\\ORM\\Mapping as ORM;\n#[ORM\\Entity]\n#[ORM\\Table(name: 'symfony_demo_post')]\nclass Post\n{\n    #[ORM\\Id]\n    #[ORM\\Column(type: 'integer')]\n    private ?int $id = null;\n\n    #[ORM\\Column(type: 'string')]\n    private ?string $title = null;\n}\n",
+    );
+
+    let mut index = ProjectIndex::new(root.to_path_buf());
+    let resp = handle_mcp_request(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "schema", "arguments": {}}}),
+        &mut index,
+    )
+    .unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let columns: Vec<&str> = payload["tables"]["symfony_demo_post"]
+        .as_array()
+        .expect("table built from the entity")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(columns, vec!["id", "title"]);
+}
+
+#[test]
+fn project_tools_run_in_the_container_only_when_the_host_cannot() {
+    use phppilot::exec::{ExecTarget, resolve_exec_target, wrapped_argv};
+    let compose = Some(ContainerKind::DockerCompose);
+
+    assert_eq!(resolve_exec_target(None, None, false), ExecTarget::Host);
+    assert_eq!(resolve_exec_target(None, compose, true), ExecTarget::Host);
+    assert_eq!(
+        resolve_exec_target(None, compose, false),
+        ExecTarget::Container(ContainerKind::DockerCompose)
+    );
+    assert_eq!(
+        resolve_exec_target(Some("container"), compose, true),
+        ExecTarget::Container(ContainerKind::DockerCompose)
+    );
+    assert_eq!(
+        resolve_exec_target(Some("host"), compose, false),
+        ExecTarget::Host
+    );
+    assert_eq!(
+        resolve_exec_target(Some("container"), None, true),
+        ExecTarget::Host
+    );
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "docker-compose.yml",
+        "services:\n  php:\n    image: php:8.4\n    volumes:\n      - ./:/app\n",
+    );
+    let (program, args) = wrapped_argv(
+        root,
+        ExecTarget::Container(ContainerKind::DockerCompose),
+        "./vendor/bin/phpstan",
+        &["analyse", "src"],
+    );
+    assert_eq!(program, "docker");
+    assert_eq!(
+        args,
+        vec![
+            "compose",
+            "exec",
+            "-T",
+            "php",
+            "./vendor/bin/phpstan",
+            "analyse",
+            "src"
+        ]
+    );
+
+    let (program, args) = wrapped_argv(root, ExecTarget::Host, "php", &["artisan", "route:list"]);
+    assert_eq!(program, "php");
+    assert_eq!(args, vec!["artisan", "route:list"]);
+}
+
+#[test]
+fn cest_target_is_the_test_method_around_the_cursor() {
+    use phppilot::lsp::summarize_codecept_output;
+    use phppilot::tasks::{CestTarget, cest_target_at_line};
+    let source = "<?php\nfinal class LoginCest\n{\n    public function _before(Tester $I): void\n    {\n    }\n\n    public function tryToLogin(Tester $I): void\n    {\n        $I->amOnPage('/login');\n    }\n}\n";
+
+    assert_eq!(
+        cest_target_at_line(source, 9),
+        Some(CestTarget {
+            class_name: "LoginCest".into(),
+            method: Some("tryToLogin".into())
+        })
+    );
+    // Inside a `_before` hook only the whole class can be run.
+    assert_eq!(
+        cest_target_at_line(source, 4),
+        Some(CestTarget {
+            class_name: "LoginCest".into(),
+            method: None
+        })
+    );
+    assert_eq!(cest_target_at_line("<?php\nclass UserTest {}\n", 1), None);
+
+    let failed = "Codeception PHP Testing Framework\n\nThere was 1 failure:\n1) LoginCest: Try to login\n Test  tests/LoginCest.php:tryToLogin\n\nFAILURES!\nTests: 1, Assertions: 1, Failures: 1.\n";
+    assert_eq!(
+        summarize_codecept_output(failed),
+        "1) LoginCest: Try to login\nFAILURES!\nTests: 1, Assertions: 1, Failures: 1."
+    );
+    assert_eq!(
+        summarize_codecept_output("x\nOK (2 tests, 5 assertions)\n"),
+        "OK (2 tests, 5 assertions)"
+    );
+
+    // Codeception stopped before running: show its error, not the usage text.
+    let not_built = "\nIn SuiteManager.php line 64:\n\n  FunctionalTester class doesn't exist in suite folder.\n  Run the 'build' command to generate it\n\nrun [-o|--override OVERRIDE] [<suite> [<test>]]\n";
+    assert_eq!(
+        summarize_codecept_output(not_built),
+        "In SuiteManager.php line 64:\nFunctionalTester class doesn't exist in suite folder.\nRun the 'build' command to generate it"
+    );
+}

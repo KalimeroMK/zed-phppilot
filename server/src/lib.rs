@@ -1,4 +1,5 @@
 pub mod debug;
+pub mod exec;
 pub mod framework;
 pub mod index;
 pub mod lsp;

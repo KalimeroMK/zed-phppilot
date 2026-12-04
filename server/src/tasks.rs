@@ -28,6 +28,47 @@ pub const CODECEPTION_RUNNABLES_SCM: &str = r#"; Codeception Cest class public a
   (#set! tag codeception-test))
 "#;
 
+/// A Codeception test under the cursor: the `*Cest` class and, when the
+/// cursor is inside one, its public test method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CestTarget {
+    pub class_name: String,
+    pub method: Option<String>,
+}
+
+/// Finds the Cest class of `source` and the test method that contains `line`
+/// (0-based). Methods starting with `_` (`_before`, `_after`, …) are hooks.
+pub fn cest_target_at_line(source: &str, line: u32) -> Option<CestTarget> {
+    let lines: Vec<&str> = source.lines().collect();
+    let class_name = lines.iter().find_map(|l| {
+        let rest = l.trim_start().split("class ").nth(1)?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        name.ends_with("Cest").then_some(name)
+    })?;
+
+    let upto = (line as usize).min(lines.len().saturating_sub(1));
+    let method = lines[..=upto].iter().rev().find_map(|l| {
+        let trimmed = l.trim_start();
+        if !trimmed.starts_with("public ") {
+            return None;
+        }
+        let rest = trimmed.split("function ").nth(1)?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        Some(name)
+    });
+
+    Some(CestTarget {
+        class_name,
+        method: method.filter(|m| !m.is_empty() && !m.starts_with('_')),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZedTaskTemplate {
     pub label: String,
@@ -159,7 +200,7 @@ pub fn discover_codeception_suites(root: &Path) -> Vec<String> {
     suites
 }
 
-fn wrap_command_for_container(
+pub fn wrap_command_for_container(
     container: Option<ContainerKind>,
     compose_service: Option<&str>,
     raw_cmd: &str,
