@@ -1,6 +1,6 @@
 [package]
 name = "phppilot"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "PHPPilot LSP, MCP server, and Zed project bootstrapper for PHP, Yii2, Yii3, Symfony, and Laravel"

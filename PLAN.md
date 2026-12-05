@@ -677,8 +677,31 @@ Twiggy language server), coverage (`test-coverage-highlight-lsp`, `coverage-lsp`
 
 Tests: `server/tests/p8_features.rs`.
 
-Not done, by the owner's choice: PHPStan, Rector and Pint / PHP-CS-Fixer diagnostics
-in the editor.
+Not done, by the owner's choice: Rector and Pint / PHP-CS-Fixer diagnostics in the
+editor.
+
+## 17. Class moves and PHPStan diagnostics (2026-12-05)
+
+The owner reversed two rows of 4.1. `phppilot setup` disables Phpactor by default, so
+with Intelephense alone nothing updated a class when its file moved (Intelephense
+renames a file after a symbol rename, never the other way round) and nothing showed
+PHPStan in the editor.
+
+| Feature | Module | Verified on |
+|---|---|---|
+| `workspace/willRenameFiles`: namespace, class name, imports and references of a moved class file or directory; the name of a moved Twig template | `server/src/moves.rs`, `rename_files_edits` in `server/src/lsp.rs` | a copy of LaravelEcomm: `Modules/Brand` moved to `Modules/Maker` and `Product.php` renamed to `Item.php`, every changed PHP file passes `php -l` |
+| PHPStan findings for the opened or saved file as diagnostics | `schedule_phpstan` in `server/src/lsp.rs`, `run_phpstan_on_file` in `server/src/quality.rs` | LaravelEcomm over the LSP protocol |
+
+Both are switched off through `lsp.phppilot.initialization_options` (`moveClasses`,
+`phpstan`), and `phppilot setup --with-phpactor` does so.
+
+Not done: Laravel editor features stay out (4.3). The `laravel` extension already
+resolves Eloquent columns, relations and query chains.
+
+To check in a real Zed: that Zed sends `workspace/willRenameFiles` to a language
+server registered by an extension, and whether the buffers it edits are saved.
+
+Tests: `server/tests/p9_moves_phpstan.rs`.
 
 Not done, and worth doing from `phppilot setup` because they are configuration, not
 code: Twiggy settings for Symfony projects, format on save with Pint or PHP-CS-Fixer,

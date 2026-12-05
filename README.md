@@ -4,7 +4,7 @@ Framework intelligence for **Yii2**, **Yii3** and **Symfony** in [Zed](https://z
 
 Designed for both local development and **Zed Remote Development** (`zed ssh://user@host/path/to/project`), where the UI runs on your Mac and `phppilot` runs directly next to the code on the remote server.
 
-**Status.** Version 0.2.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet and has not been checked in a running Zed; install it as a dev extension (see below).
+**Status.** Version 0.3.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet and has not been checked in a running Zed; install it as a dev extension (see below).
 
 ---
 
@@ -65,7 +65,27 @@ PHPPilot does not repeat what the registry already has. `phppilot setup` adds `p
 - **Code lens** above each route definition with its reference count.
 - **Outline** (document symbols): the routes a controller or route file defines, and Twig `block` and `macro` names.
 
-### 6. Names Defined Elsewhere in the Project
+### 6. Moving Files and PHPStan in the Editor
+- **Moving or renaming a PHP class file** (or a directory of them) in Zed's project panel updates the `namespace` and the class name in the file, and every `use`, fully qualified name, `Foo::class` and class-name string that refers to it, in PHP, YAML, XML, NEON, Twig and JSON files. A file that used the class without an import because it shared its namespace gets a `use`, and the moved file gets one for each neighbour it left behind. The class comes from the PSR-4 map in `composer.json`; a file outside the map, or one whose `namespace` does not match its directory, is left alone. Namespace-relative names such as `Sub\Foo` are not rewritten.
+- **Moving a Twig template** in a Symfony project updates its name in `render()`, `{% extends %}`, `{% include %}` and the other places the references above cover.
+- **PHPStan findings as diagnostics** for the file you open or save, when the project has `phpstan.neon` and `vendor/bin/phpstan`. The run uses the project's configuration and result cache and goes through the container when the host has no `php` (see *Host or container*). One run at a time; a run overtaken by a later save is dropped.
+
+Both are set in `lsp.phppilot.initialization_options`:
+
+```json
+"lsp": {
+  "phppilot": {
+    "initialization_options": {
+      "phpstan": "onSave",
+      "moveClasses": true
+    }
+  }
+}
+```
+
+`phpstan` is `true` (on open and on save, the default), `"onSave"` or `false`. `moveClasses: false` leaves class moves to another language server; Twig template names are still updated. `phppilot setup --with-phpactor` writes `moveClasses: false`, and `phpstan: false` when the project has PHPStan, because Phpactor does both itself.
+
+### 7. Names Defined Elsewhere in the Project
 Completion, go to definition and hover for string literals that name something the project defines:
 - **Environment variables** in `%env(NAME)%` / `%env(resolve:NAME)%` (YAML and PHP attributes), `$_ENV['NAME']`, `$_SERVER['NAME']` and `getenv('NAME')`, from `.env`, `.env.local`, `.env.dist`, `.env.example`, `.env.dev`, `.env.test`, `.env.prod`, `.env.docker`. Only names are indexed, never values. A `%env()%` name that no dotenv file defines gets a hint (`phppilot.undefined_env`). Laravel's `env()` is left to the Laravel extensions.
 - **Symfony services**: `'@service.id'` and class names in the YAML config (service keys, `class:` values, autowired classes through the PSR-4 map), and `#[Autowire(service: '…')]` / `#[Autowire(param: '…')]` in PHP.
@@ -74,7 +94,7 @@ Completion, go to definition and hover for string literals that name something t
 - **Yii2 RBAC**: `can('…')` and `'roles' => [...]`, from `createPermission()` / `createRole()` calls and `rbac/items.php`.
 - **Yii3 params**: `$params['…']`, from the top-level keys of `config/**/params*.php`.
 
-### 7. MCP Context Server for Zed Agent & Claude Code (`G5`)
+### 8. MCP Context Server for Zed Agent & Claude Code (`G5`)
 11 MCP tools over stdio (`phppilot mcp`). Output is compact JSON with paths relative to the project root. List tools return `{total, offset, returned, items}` and take `limit` (default 50, max 500) and `offset`; `schema` and `models` return a summary with counts on a large project until you pass `table` or `name`.
 - `routes` — unified route table across Yii3, Yii2, Symfony, and Laravel (with opt-in `runtime: true` console mode). The static Laravel table reads the project's own route files, including `Route::resource` / `apiResource` / `match`; routes registered by vendor packages only appear with `runtime: true`.
 - `schema` — database tables and columns parsed from Doctrine, Yii2, Yii3, and Laravel migrations, applied in file-name order (`dropColumn` and `renameColumn` are followed; indexes and foreign keys are not listed as columns). A table that has a mapped entity or model but no migration is built from the entity's columns.
@@ -88,7 +108,7 @@ Completion, go to definition and hover for string literals that name something t
 - `tests` — runs Pest, PHPUnit or Codeception for one file, one test (`path`, `filter`) or the whole suite, and returns pass/fail, the result lines and the end of the output.
 - `logs` — the last lines of the newest application log (`var/log`, `storage/logs`, `runtime/logs`), optionally only lines containing a text such as `ERROR`.
 
-### 8. Codeception, Container Tasks, and Xdebug Configuration (`G6`, `G7`, `G8`)
+### 9. Codeception, Container Tasks, and Xdebug Configuration (`G6`, `G7`, `G8`)
 - **`.zed/tasks.json`**: generates Codeception (`codecept test $ZED_SYMBOL`, per-suite tasks from `tests/*.suite.yml`), Pest, PHPUnit, Pint, PHP-CS-Fixer, PHPStan, Psalm, framework console, and Composer tasks — automatically wrapped for **Laravel Sail** (`./vendor/bin/sail`), **DDEV** (`ddev exec`), **Lando** (`lando`), or **Docker Compose** (`docker compose exec <service>`). Sail is used only when a compose file defines its `laravel.test` service; the `laravel/sail` package alone, which every Laravel skeleton requires, is not enough.
 - **Running a Cest test**: the run icon in the gutter comes from the `php` extension's `runnables.scm`, which matches classes named `*Test`, and another extension cannot add queries to the PHP language. For `*Cest` classes PHPPilot offers two code actions instead, with the cursor in a test method: *Run Codeception test `LoginCest::tryToLogin`* and *Run all Codeception tests in `LoginCest`*. The result arrives as a notification and the full output goes to the language server log.
 - **`.zed/debug.json`**: generates Zed `Xdebug` scenarios with `pathMappings` for Sail (`"/var/www/html": "$ZED_WORKTREE_ROOT"`), Docker Compose (auto-detecting the container mount path from `volumes:`), DDEV, and Lando, while preserving any scenario edited by the user.
@@ -129,7 +149,7 @@ In a remote project `phppilot` runs on the server, but Zed reads `auto_install_e
 
 #### Host or container
 
-`quality`, `branch_review`, `routes` with `runtime: true` and the Codeception code actions run the project's own tools. They run on the host when it has `php`, and inside the project's container (Sail, DDEV, Lando, `docker compose exec -T <service>`) when it does not. Set `PHPPILOT_EXEC=host` or `PHPPILOT_EXEC=container` to decide yourself, for example in the `env` of `context_servers.phppilot`. Paths reported from inside the container are mapped back to project-relative paths.
+`quality`, `branch_review`, `routes` with `runtime: true`, the Codeception code actions and the PHPStan diagnostics run the project's own tools. They run on the host when it has `php`, and inside the project's container (Sail, DDEV, Lando, `docker compose exec -T <service>`) when it does not. Set `PHPPILOT_EXEC=host` or `PHPPILOT_EXEC=container` to decide yourself, for example in the `env` of `context_servers.phppilot`. Paths reported from inside the container are mapped back to project-relative paths.
 
 The Linux release binaries are statically linked (musl), so they run on hosts with an older glibc.
 
@@ -143,7 +163,7 @@ claude mcp add phppilot -- /path/to/phppilot mcp --project /path/to/php-project
 [phppilot]
 submodule = "extensions/phppilot"
 path = "extension"
-version = "0.2.0"
+version = "0.3.0"
 ```
 
 ---

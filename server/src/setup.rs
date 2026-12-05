@@ -574,6 +574,20 @@ pub fn run_setup(
         ));
     }
 
+    // Phpactor answers file renames itself, and reports PHPStan's findings
+    // when the project has PHPStan; PHPPilot doing the same would apply every
+    // edit and show every finding twice.
+    if options.with_phpactor {
+        desired_entries.push((
+            vec!["lsp", "phppilot", "initialization_options"],
+            "lsp.phppilot.initialization_options".to_string(),
+            json!({
+                "moveClasses": false,
+                "phpstan": !profile.quality_tools.phpstan
+            }),
+        ));
+    }
+
     // Context server (`phppilot mcp` with `"remote": true`)
     desired_entries.push((
         vec!["context_servers", "phppilot"],
@@ -842,6 +856,11 @@ mod tests {
             project_json
                 .pointer("/lsp/phpactor/initialization_options/language_server_phpstan.enabled"),
             Some(&json!(true))
+        );
+        // With Phpactor on, PHPPilot leaves file renames and PHPStan to it.
+        assert_eq!(
+            project_json.pointer("/lsp/phppilot/initialization_options"),
+            Some(&json!({"moveClasses": false, "phpstan": false}))
         );
 
         // Acceptance criterion: A second run reports no changes

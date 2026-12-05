@@ -287,6 +287,16 @@ fn run_vendor_tool(
     args: &[&str],
     extra_paths: &[String],
 ) -> Result<String, String> {
+    run_vendor_tool_within(root, bin_name, args, extra_paths, tool_timeout())
+}
+
+fn run_vendor_tool_within(
+    root: &Path,
+    bin_name: &str,
+    args: &[&str],
+    extra_paths: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
     let local_bin = root.join("vendor").join("bin").join(bin_name);
     if !local_bin.is_file() {
         return Err(format!("vendor/bin/{bin_name} not installed"));
@@ -295,13 +305,58 @@ fn run_vendor_tool(
     let mut all_args: Vec<&str> = args.to_vec();
     all_args.extend(extra_paths.iter().map(String::as_str));
     let cmd = project_command(root, &relative_bin, &all_args);
-    let output = run_with_timeout(cmd, tool_timeout())?;
+    let output = run_with_timeout(cmd, timeout)?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if stdout.trim().is_empty() && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(stderr.trim().to_string());
     }
     Ok(stdout)
+}
+
+/// How long PHPStan may take on the one file the editor just saved.
+const EDITOR_PHPSTAN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether the project has PHPStan configured and installed.
+pub fn phpstan_available(root: &Path) -> bool {
+    detect_quality_tools(root).phpstan && root.join("vendor/bin/phpstan").is_file()
+}
+
+/// PHPStan's findings for one file, given relative to the project root. The
+/// run uses the project's own configuration and result cache, on the host or
+/// in the container like every other project tool.
+pub fn run_phpstan_on_file(root: &Path, rel_path: &str) -> Result<Vec<AnalysisFinding>, String> {
+    let out = run_vendor_tool_within(
+        root,
+        "phpstan",
+        &[
+            "analyse",
+            "--error-format=json",
+            "--no-progress",
+            "--memory-limit=1G",
+        ],
+        &[rel_path.to_string()],
+        EDITOR_PHPSTAN_TIMEOUT.min(tool_timeout()),
+    )?;
+    if extract_json_payload(&out).is_none() {
+        return Err(out.trim().lines().last().unwrap_or("no output").to_string());
+    }
+    Ok(findings_for_file(parse_phpstan_output(&out), rel_path))
+}
+
+/// Keeps the findings that belong to `rel_path`. PHPStan reports absolute
+/// paths, which are container paths when it ran there, and marks a trait
+/// analysed through a class as `Trait.php (in context of class X)`.
+pub fn findings_for_file(findings: Vec<AnalysisFinding>, rel_path: &str) -> Vec<AnalysisFinding> {
+    let rel = rel_path.replace('\\', "/");
+    findings
+        .into_iter()
+        .filter(|f| {
+            let file = f.file.split(" (in context of").next().unwrap_or("");
+            let file = file.replace('\\', "/");
+            file == rel || file.ends_with(&format!("/{rel}"))
+        })
+        .collect()
 }
 
 pub fn run_quality_checks(root: &Path, paths: &[String]) -> QualityReport {

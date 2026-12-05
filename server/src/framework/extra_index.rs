@@ -20,7 +20,7 @@ pub struct Entry {
     pub character: u32,
 }
 
-fn project_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+pub fn project_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = WalkDir::new(root)
         .follow_links(false)
         .into_iter()

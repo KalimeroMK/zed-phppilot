@@ -6,6 +6,7 @@ pub mod framework;
 pub mod index;
 pub mod lsp;
 pub mod mcp;
+pub mod moves;
 pub mod outline;
 pub mod parse;
 pub mod quality;

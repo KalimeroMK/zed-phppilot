@@ -1,13 +1,14 @@
 use crate::exec::project_command;
 use crate::extra::resolve_at;
 use crate::framework::detect::{PhpFramework, detect_php_framework};
+use crate::framework::extra_index::psr4_roots;
 use crate::framework::symfony::{
     SymfonyCallAtCursor, detect_symfony_call_at_cursor, find_all_symfony_references_in_document,
     list_symfony_templates, resolve_symfony_template_candidates,
 };
 use crate::framework::yii_common::{
     TranslationCursor, detect_member_access_at_cursor, detect_translation_call_at_cursor,
-    expand_alias_string, find_all_yii_t_calls, string_literal_at_cursor,
+    expand_alias_string, find_all_yii_t_calls, should_skip_dir, string_literal_at_cursor,
 };
 use crate::framework::yii2::{
     detect_yii2_app_component_at_cursor, detect_yii2_render_call_at_cursor,
@@ -20,8 +21,11 @@ use crate::framework::yii3::{
     list_yii3_views, resolve_yii3_view_candidates,
 };
 use crate::index::ProjectIndex;
+use crate::moves::{class_moves, expand_renames, namespace_moves, plan_class_moves, position_at};
 use crate::outline::{OutlineKind, document_outline};
-use crate::quality::{run_with_timeout, tool_timeout};
+use crate::quality::{
+    AnalysisFinding, phpstan_available, run_phpstan_on_file, run_with_timeout, tool_timeout,
+};
 use crate::setup::{
     SetupOptions, looks_like_remote_host, needs_setup_prompt, portable_binary_command,
     record_declined_setup, resolve_user_settings_path, run_setup,
@@ -31,11 +35,11 @@ use crate::usages::{
     SymbolKind as UsageKind, definition_sites, is_valid_route_name, references_to, symbol_at,
 };
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
@@ -301,9 +305,180 @@ pub fn compute_document_diagnostics(
     diagnostics
 }
 
+/// When PHPStan runs on a file for the editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhpstanMode {
+    Off,
+    OnSave,
+    OnOpenAndSave,
+}
+
+/// `lsp.phppilot.initialization_options` in the Zed settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LspOptions {
+    /// `"phpstan": true` (on open and on save, the default), `"onSave"`, or `false`.
+    pub phpstan: PhpstanMode,
+    /// `"moveClasses": false` leaves the namespace and the references of a
+    /// moved class file to another language server.
+    pub move_classes: bool,
+}
+
+impl Default for LspOptions {
+    fn default() -> Self {
+        Self {
+            phpstan: PhpstanMode::OnOpenAndSave,
+            move_classes: true,
+        }
+    }
+}
+
+impl LspOptions {
+    pub fn from_initialization_options(options: Option<&serde_json::Value>) -> Self {
+        let mut out = Self::default();
+        let Some(options) = options else {
+            return out;
+        };
+        match options.get("phpstan") {
+            Some(serde_json::Value::Bool(false)) => out.phpstan = PhpstanMode::Off,
+            Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("onSave") => {
+                out.phpstan = PhpstanMode::OnSave
+            }
+            Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("off") => {
+                out.phpstan = PhpstanMode::Off
+            }
+            _ => {}
+        }
+        if options.get("moveClasses") == Some(&serde_json::Value::Bool(false)) {
+            out.move_classes = false;
+        }
+        out
+    }
+}
+
+/// PHPStan findings as diagnostics. PHPStan reports a line and no column, so
+/// the range is the line's text without its indentation.
+pub fn phpstan_diagnostics(findings: &[AnalysisFinding], text: &str) -> Vec<Diagnostic> {
+    let lines: Vec<&str> = text.lines().collect();
+    let width = |s: &str| s.encode_utf16().count() as u32;
+    findings
+        .iter()
+        .map(|finding| {
+            let line = finding.line.unwrap_or(1).saturating_sub(1);
+            let line_text = lines.get(line as usize).copied().unwrap_or("");
+            let indent = line_text.len() - line_text.trim_start().len();
+            Diagnostic {
+                range: Range {
+                    start: Position {
+                        line,
+                        character: width(&line_text[..indent]),
+                    },
+                    end: Position {
+                        line,
+                        character: width(line_text.trim_end()),
+                    },
+                },
+                severity: Some(DiagnosticSeverity::ERROR),
+                code: (!finding.identifier.is_empty())
+                    .then(|| NumberOrString::String(finding.identifier.clone())),
+                source: Some("phpstan".to_string()),
+                message: finding.message.clone(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// Whether PHPStan should look at this file: PHP source of the project, not
+/// a Blade template and not under `vendor` or a cache directory.
+pub fn phpstan_target(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if !rel.ends_with(".php") || rel.ends_with(".blade.php") || rel.split('/').any(should_skip_dir)
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+/// The edits for a set of renamed files and directories: the class in a moved
+/// PHP file with everything that names it, and the name of a moved Twig
+/// template wherever it is rendered, extended or included.
+pub fn rename_files_edits(
+    index: &mut ProjectIndex,
+    renames: &[(PathBuf, PathBuf)],
+    move_classes: bool,
+) -> HashMap<Url, Vec<TextEdit>> {
+    let files = expand_renames(renames);
+    let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+
+    if move_classes {
+        let root = index.root.clone();
+        let roots = psr4_roots(&root);
+        let read = |p: &Path| index.get_document_text(p);
+        let moves = class_moves(&roots, &files, &read);
+        let namespaces = namespace_moves(&roots, renames);
+        for (path, edits) in plan_class_moves(&root, &roots, &moves, &namespaces, &read) {
+            let (Some(text), Ok(uri)) = (read(&path), Url::from_file_path(&path)) else {
+                continue;
+            };
+            let at = |offset: usize| {
+                let (line, character) = position_at(&text, offset);
+                Position { line, character }
+            };
+            changes
+                .entry(uri)
+                .or_default()
+                .extend(edits.into_iter().map(|e| TextEdit {
+                    range: Range {
+                        start: at(e.start),
+                        end: at(e.end),
+                    },
+                    new_text: e.new_text,
+                }));
+        }
+    }
+
+    if index.framework == Some(PhpFramework::Symfony) {
+        let templates = index.root.join("templates");
+        let name = |p: &Path| {
+            p.strip_prefix(&templates)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        };
+        // Ranges come from a fresh scan: a stale range would corrupt a file.
+        index.invalidate_project_caches();
+        for (old, new) in &files {
+            let (Some(old_name), Some(new_name)) = (name(old), name(new)) else {
+                continue;
+            };
+            for usage in references_to(index, UsageKind::SymfonyTemplate, &old_name, false) {
+                if let Ok(uri) = Url::from_file_path(&usage.file) {
+                    changes.entry(uri).or_default().push(TextEdit {
+                        range: to_lsp_range(&usage.range),
+                        new_text: new_name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    changes
+}
+
+#[derive(Default)]
+struct PhpstanState {
+    findings: HashMap<PathBuf, Vec<Diagnostic>>,
+    /// Counts the runs asked for per file, so a run that was overtaken by a
+    /// later save is dropped instead of publishing stale findings.
+    generation: HashMap<PathBuf, u64>,
+}
+
 pub struct PhpPilotLsp {
     client: Client,
     state: Arc<RwLock<Option<ProjectIndex>>>,
+    options: Arc<RwLock<LspOptions>>,
+    phpstan: Arc<Mutex<PhpstanState>>,
+    /// One PHPStan process at a time.
+    phpstan_run: Arc<Mutex<()>>,
 }
 
 impl PhpPilotLsp {
@@ -311,7 +486,80 @@ impl PhpPilotLsp {
         Self {
             client,
             state: Arc::new(RwLock::new(None)),
+            options: Arc::new(RwLock::new(LspOptions::default())),
+            phpstan: Arc::new(Mutex::new(PhpstanState::default())),
+            phpstan_run: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Runs PHPStan on one file in the background and publishes what it finds
+    /// together with PHPPilot's own diagnostics for that file.
+    async fn schedule_phpstan(&self, uri: Url, path: PathBuf, opened: bool) {
+        match self.options.read().await.phpstan {
+            PhpstanMode::Off => return,
+            PhpstanMode::OnSave if opened => return,
+            _ => {}
+        }
+        let Some(root) = self.state.read().await.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        let Some(rel) = phpstan_target(&root, &path) else {
+            return;
+        };
+        if !phpstan_available(&root) {
+            return;
+        }
+        let generation = {
+            let mut phpstan = self.phpstan.lock().await;
+            let counter = phpstan.generation.entry(path.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        let client = self.client.clone();
+        let state = self.state.clone();
+        let phpstan = self.phpstan.clone();
+        let run = self.phpstan_run.clone();
+        tokio::spawn(async move {
+            let _running = run.lock().await;
+            if phpstan.lock().await.generation.get(&path) != Some(&generation) {
+                return;
+            }
+            let (run_root, run_rel) = (root.clone(), rel.clone());
+            let result =
+                tokio::task::spawn_blocking(move || run_phpstan_on_file(&run_root, &run_rel)).await;
+            let findings = match result {
+                Ok(Ok(findings)) => findings,
+                Ok(Err(reason)) => {
+                    client
+                        .log_message(
+                            MessageType::WARNING,
+                            format!("PHPPilot: phpstan did not analyse {rel}: {reason}"),
+                        )
+                        .await;
+                    Vec::new()
+                }
+                Err(_) => return,
+            };
+            let (text, mut diagnostics) = {
+                let mut guard = state.write().await;
+                let Some(index) = guard.as_mut() else {
+                    return;
+                };
+                let text = index.get_document_text(&path).unwrap_or_default();
+                let own = compute_document_diagnostics(index, &path, &text);
+                (text, own)
+            };
+            let found = phpstan_diagnostics(&findings, &text);
+            {
+                let mut phpstan = phpstan.lock().await;
+                if phpstan.generation.get(&path) != Some(&generation) {
+                    return;
+                }
+                phpstan.findings.insert(path.clone(), found.clone());
+            }
+            diagnostics.extend(found);
+            client.publish_diagnostics(uri, diagnostics, None).await;
+        });
     }
 
     fn resolve_home_and_user_settings() -> (PathBuf, PathBuf) {
@@ -333,13 +581,18 @@ impl PhpPilotLsp {
     }
 
     async fn publish_diagnostics_for_uri(&self, uri: Url, path: &Path, text: &str) {
-        let diags = {
+        let mut diags = {
             let mut guard = self.state.write().await;
             match guard.as_mut() {
                 Some(index) => compute_document_diagnostics(index, path, text),
                 None => Vec::new(),
             }
         };
+        // A publish replaces everything this server said about the file, so
+        // the last PHPStan findings go out again with every one.
+        if let Some(found) = self.phpstan.lock().await.findings.get(path) {
+            diags.extend(found.iter().cloned());
+        }
         self.client.publish_diagnostics(uri, diags, None).await;
     }
 }
@@ -363,6 +616,19 @@ impl LanguageServer for PhpPilotLsp {
             let mut guard = self.state.write().await;
             *guard = Some(ProjectIndex::new(root));
         }
+        *self.options.write().await =
+            LspOptions::from_initialization_options(params.initialization_options.as_ref());
+
+        // Zed asks before it renames or moves a file or directory, and applies
+        // the edits it gets back.
+        let rename_filter = |glob: &str, kind| FileOperationFilter {
+            scheme: Some("file".to_string()),
+            pattern: FileOperationPattern {
+                glob: glob.to_string(),
+                matches: Some(kind),
+                options: None,
+            },
+        };
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -404,6 +670,19 @@ impl LanguageServer for PhpPilotLsp {
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: vec![RUN_CODECEPTION_COMMAND.to_string()],
                     ..Default::default()
+                }),
+                workspace: Some(WorkspaceServerCapabilities {
+                    workspace_folders: None,
+                    file_operations: Some(WorkspaceFileOperationsServerCapabilities {
+                        will_rename: Some(FileOperationRegistrationOptions {
+                            filters: vec![
+                                rename_filter("**/*.php", FileOperationPatternKind::File),
+                                rename_filter("**/*.twig", FileOperationPatternKind::File),
+                                rename_filter("**", FileOperationPatternKind::Folder),
+                            ],
+                        }),
+                        ..Default::default()
+                    }),
                 }),
                 ..Default::default()
             },
@@ -557,7 +836,9 @@ impl LanguageServer for PhpPilotLsp {
                     index.update_open_buffer(path.clone(), text.clone());
                 }
             }
-            self.publish_diagnostics_for_uri(uri, &path, &text).await;
+            self.publish_diagnostics_for_uri(uri.clone(), &path, &text)
+                .await;
+            self.schedule_phpstan(uri, path, true).await;
         }
     }
 
@@ -578,13 +859,46 @@ impl LanguageServer for PhpPilotLsp {
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let mut guard = self.state.write().await;
-        if let Some(index) = guard.as_mut() {
-            if let Ok(path) = params.text_document.uri.to_file_path() {
-                index.forget_file(&path);
+        let uri = params.text_document.uri;
+        let path = uri.to_file_path().ok();
+        {
+            let mut guard = self.state.write().await;
+            if let Some(index) = guard.as_mut() {
+                if let Some(path) = &path {
+                    index.forget_file(path);
+                }
+                index.invalidate_project_caches();
             }
-            index.invalidate_project_caches();
         }
+        if let Some(path) = path {
+            self.schedule_phpstan(uri, path, false).await;
+        }
+    }
+
+    async fn will_rename_files(&self, params: RenameFilesParams) -> Result<Option<WorkspaceEdit>> {
+        let renames: Vec<(PathBuf, PathBuf)> = params
+            .files
+            .iter()
+            .filter_map(|f| {
+                Some((
+                    Url::parse(&f.old_uri).ok()?.to_file_path().ok()?,
+                    Url::parse(&f.new_uri).ok()?.to_file_path().ok()?,
+                ))
+            })
+            .collect();
+        let move_classes = self.options.read().await.move_classes;
+        let mut guard = self.state.write().await;
+        let Some(index) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let changes = rename_files_edits(index, &renames, move_classes);
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }))
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
