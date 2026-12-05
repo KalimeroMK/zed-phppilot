@@ -125,6 +125,7 @@ fn test_g7_and_g8_sail_container_tasks_and_xdebug_path_mappings_with_user_edit_p
         prefer_official_laravel: false,
         with_phpactor: true,
         write_user_settings: true,
+        project_only: false,
     };
 
     let outcome1 = run_setup(&opts, None).unwrap();
@@ -247,6 +248,7 @@ fn test_docker_compose_multiple_services_and_custom_docroot_warning() {
         prefer_official_laravel: false,
         with_phpactor: true,
         write_user_settings: true,
+        project_only: false,
     };
 
     let outcome = run_setup(&opts, None).unwrap();

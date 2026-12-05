@@ -86,6 +86,7 @@ fn test_g1_bootstrap_all_four_fixtures_and_idempotence() {
             prefer_official_laravel: false,
             with_phpactor: true,
             write_user_settings: true,
+            project_only: false,
         };
 
         let outcome1 = run_setup(&opts, None).unwrap();

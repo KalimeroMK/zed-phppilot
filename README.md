@@ -4,7 +4,7 @@ Framework intelligence for **Yii2**, **Yii3** and **Symfony** in [Zed](https://z
 
 Designed for both local development and **Zed Remote Development** (`zed ssh://user@host/path/to/project`), where the UI runs on your Mac and `phppilot` runs directly next to the code on the remote server.
 
-**Status.** Version 0.4.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet; install it as a dev extension (see below). As a dev extension it was checked in Zed 1.31.0 on macOS (Apple Silicon): the language server starts and the release binary downloads.
+**Status.** Version 0.4.1. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet; install it as a dev extension (see below). As a dev extension it was checked in Zed 1.31.0 on macOS (Apple Silicon): the language server starts and the release binary downloads.
 
 ---
 
@@ -138,6 +138,9 @@ cargo build --release -p zed_phppilot --target wasm32-wasip2
 ```
 
 ### Bootstrap a PHP Project
+
+Zed offers the setup once when it opens a PHP project that has none. Started that way it stays inside the project: it writes `.zed/settings.json`, `.zed/tasks.json` and `.zed/debug.json`, reads nothing from your home directory (no licence key lookup) and leaves your own Zed settings alone, listing the extensions to add to `auto_install_extensions` instead. Run it from a terminal for the rest:
+
 ```bash
 # Interactive setup (prompts for Intelephense Premium key or falls back to Free)
 phppilot setup --project /path/to/php-project
@@ -177,10 +180,10 @@ claude mcp add phppilot -- /path/to/phppilot mcp --project /path/to/php-project
 
 ### Zed Extension Registry Entry (`zed-industries/extensions`)
 ```toml
-[phppilot]
-submodule = "extensions/phppilot"
+[phppilot-lsp]
+submodule = "extensions/phppilot-lsp"
 path = "extension"
-version = "0.4.0"
+version = "0.4.1"
 ```
 
 ---

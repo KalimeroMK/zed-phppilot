@@ -56,6 +56,11 @@ pub struct SetupOptions {
     /// Edit `auto_install_extensions` in the user settings file. False on a
     /// remote host, where that file belongs to the machine running the Zed UI.
     pub write_user_settings: bool,
+    /// Stay inside the project: do not read or write the user's Zed settings
+    /// and do not look for a licence key under the home directory. Set when
+    /// the setup is started from the editor, where the language server keeps
+    /// to the project; `phppilot setup` in a terminal is the user's own act.
+    pub project_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,10 +132,36 @@ pub fn resolve_intelephense_mode(
     existing_project_settings: Option<&Value>,
     prompt_fn: Option<&dyn Fn() -> Option<String>>,
 ) -> IntelephenseMode {
+    resolve_intelephense_mode_in(
+        cli_key,
+        Some(home_dir),
+        env_key,
+        existing_user_settings,
+        existing_project_settings,
+        prompt_fn,
+    )
+}
+
+/// `home_dir` is `None` when the home directory must not be touched: the
+/// licence files and the Sublime Text settings under it are then not read,
+/// and a key is not saved there.
+fn resolve_intelephense_mode_in(
+    cli_key: Option<&str>,
+    home_dir: Option<&Path>,
+    env_key: Option<&str>,
+    existing_user_settings: Option<&Value>,
+    existing_project_settings: Option<&Value>,
+    prompt_fn: Option<&dyn Fn() -> Option<String>>,
+) -> IntelephenseMode {
+    let save = |key: &str| {
+        if let Some(home) = home_dir {
+            save_intelephense_licence_file(home, key).ok();
+        }
+    };
     // 1. Explicit CLI key: if provided and valid -> Premium; if provided and invalid -> Free fallback
     if let Some(raw_cli) = cli_key {
         if let Some(valid) = read_key_candidate_or_file(raw_cli) {
-            save_intelephense_licence_file(home_dir, &valid).ok();
+            save(&valid);
             return IntelephenseMode::Premium {
                 licence_key: valid,
                 source: "cli".to_string(),
@@ -167,6 +198,9 @@ pub fn resolve_intelephense_mode(
         ".config/intelephense/licence.txt",
         ".config/intelephense/license.txt",
     ] {
+        let Some(home_dir) = home_dir else {
+            break;
+        };
         let candidate = home_dir.join(rel);
         if let Ok(content) = fs::read_to_string(&candidate)
             && let Some(valid) = read_key_candidate_or_file(&content)
@@ -202,6 +236,9 @@ pub fn resolve_intelephense_mode(
         ".config/sublime-text/Packages/User/LSP-intelephense.sublime-settings",
         "Library/Application Support/Sublime Text/Packages/User/LSP-intelephense.sublime-settings",
     ] {
+        let Some(home_dir) = home_dir else {
+            break;
+        };
         let candidate = home_dir.join(rel);
         if let Ok(text) = fs::read_to_string(&candidate)
             && let Ok(parsed) = parse_jsonc(&text)
@@ -228,7 +265,7 @@ pub fn resolve_intelephense_mode(
             };
         }
         if let Some(valid) = read_key_candidate_or_file(&entered) {
-            save_intelephense_licence_file(home_dir, &valid).ok();
+            save(&valid);
             return IntelephenseMode::Premium {
                 licence_key: valid,
                 source: "interactive_prompt".to_string(),
@@ -376,7 +413,7 @@ pub fn run_setup(
 ) -> Result<SetupOutcome> {
     let profile = detect_project_profile(&options.project_root);
 
-    let old_user_text = if options.user_settings_path.is_file() {
+    let old_user_text = if !options.project_only && options.user_settings_path.is_file() {
         fs::read_to_string(&options.user_settings_path)
             .with_context(|| format!("failed to read {}", options.user_settings_path.display()))?
     } else {
@@ -397,9 +434,9 @@ pub fn run_setup(
         .or_else(|_| std::env::var("INTELEPHENSE_LICENSE_KEY"))
         .ok();
 
-    let intelephense = resolve_intelephense_mode(
+    let intelephense = resolve_intelephense_mode_in(
         options.cli_intelephense_key.as_deref(),
-        &options.home_dir,
+        (!options.project_only).then_some(options.home_dir.as_path()),
         env_key.as_deref(),
         Some(&existing_user_json),
         Some(&existing_project_json),
@@ -433,7 +470,7 @@ pub fn run_setup(
     }
 
     let wanted_extensions: Vec<String> = ext_ids.iter().map(|s| s.to_string()).collect();
-    let user_settings_skipped = !options.write_user_settings;
+    let user_settings_skipped = !options.write_user_settings || options.project_only;
     if user_settings_skipped {
         new_user_text = old_user_text.clone();
     }
@@ -821,6 +858,7 @@ mod tests {
             prefer_official_laravel: false,
             with_phpactor: true,
             write_user_settings: true,
+            project_only: false,
         };
 
         assert!(needs_setup_prompt(project.path()));

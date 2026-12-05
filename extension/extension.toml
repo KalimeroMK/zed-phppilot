@@ -1,7 +1,7 @@
-id = "phppilot"
+id = "phppilot-lsp"
 name = "PHPPilot"
 description = "Framework intelligence for Yii2, Yii3 and Symfony: routes, views, translations, services, Doctrine and ActiveRecord, class file moves, PHPStan diagnostics and project formatting."
-version = "0.4.0"
+version = "0.4.1"
 schema_version = 1
 authors = ["Zoran Bogoevski <zbogoevski@gmail.com>"]
 repository = "https://github.com/KalimeroMK/zed-phppilot"

@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
                 prefer_official_laravel: official_laravel,
                 with_phpactor,
                 write_user_settings,
+                project_only: false,
             };
 
             let can_prompt = !non_interactive && io::stdin().is_terminal();

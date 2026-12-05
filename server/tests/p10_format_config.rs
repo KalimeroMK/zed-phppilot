@@ -401,6 +401,7 @@ fn setup_points_the_php_formatter_at_phppilot_when_the_project_has_one() {
         prefer_official_laravel: false,
         with_phpactor: false,
         write_user_settings: true,
+        project_only: false,
     };
     let settings = |project: &Path| {
         parse_jsonc(&fs::read_to_string(project.join(".zed/settings.json")).unwrap()).unwrap()
@@ -418,5 +419,67 @@ fn setup_points_the_php_formatter_at_phppilot_when_the_project_has_one() {
     assert_eq!(
         settings(project.path()).pointer("/languages/PHP/formatter"),
         Some(&json!({"language_server": {"name": "phppilot"}}))
+    );
+}
+
+#[test]
+fn a_setup_started_from_the_editor_stays_inside_the_project() {
+    use phppilot::parse::jsonc::parse_jsonc;
+    use phppilot::setup::{SetupOptions, run_setup};
+
+    let project = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    write(
+        project.path(),
+        "composer.json",
+        r#"{"require": {"symfony/framework-bundle": "^7"}}"#,
+    );
+    write(project.path(), "bin/console", "");
+    // A licence key and user settings that a terminal `phppilot setup` would use.
+    write(home.path(), "intelephense/licence.txt", "PREM1234567890KEY");
+    let user_settings = write(
+        home.path(),
+        ".config/zed/settings.json",
+        "{\n  // mine\n}\n",
+    );
+
+    let mut options = SetupOptions {
+        project_root: project.path().to_path_buf(),
+        user_settings_path: user_settings.clone(),
+        home_dir: home.path().to_path_buf(),
+        cli_intelephense_key: None,
+        phppilot_binary: "phppilot".to_string(),
+        prefer_official_laravel: false,
+        with_phpactor: false,
+        write_user_settings: true,
+        project_only: true,
+    };
+    let outcome = run_setup(&options, None).unwrap();
+    assert!(!outcome.intelephense.is_premium());
+    assert!(outcome.user_settings_skipped);
+    assert!(!outcome.user_settings_changed);
+    assert_eq!(outcome.wanted_extensions, ["php", "twig"]);
+    assert_eq!(
+        fs::read_to_string(&user_settings).unwrap(),
+        "{\n  // mine\n}\n"
+    );
+    let project_settings = project.path().join(".zed/settings.json");
+    let written = parse_jsonc(&fs::read_to_string(&project_settings).unwrap()).unwrap();
+    assert!(
+        written
+            .pointer("/lsp/intelephense/initialization_options")
+            .is_none()
+    );
+    assert!(written.pointer("/languages/PHP/language_servers").is_some());
+
+    // The same options from a terminal read the key and edit the user settings.
+    options.project_only = false;
+    let outcome = run_setup(&options, None).unwrap();
+    assert!(outcome.intelephense.is_premium());
+    assert!(outcome.user_settings_changed);
+    assert!(
+        fs::read_to_string(&user_settings)
+            .unwrap()
+            .contains("\"php\": true")
     );
 }

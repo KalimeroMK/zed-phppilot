@@ -283,7 +283,8 @@ send `window/showMessageRequest` (supported, 3.1):
 > PHPPilot: this is a **Symfony** project. Set up Zed for it?
 > [Set up] [Not now] [Never for this project]
 
-`Set up` runs the same code as `phppilot setup`. `Never` writes the marker with
+`Set up` runs the same code as `phppilot setup` with `project_only` (see 19): only
+the project's `.zed/` files are written. `Never` writes the marker with
 `"declined": true`.
 
 ### 6.2.1 Intelephense Premium license prompt and Free fallback
@@ -737,3 +738,16 @@ Two publishing rules of `zed-industries/extensions` changed the extension in 0.4
   `context_servers.phppilot` in `.zed/settings.json`, as it already did.
 - The licence has to be in the extension's own directory when the extension lives in
   a subdirectory: `extension/LICENSE` is a copy of the root `LICENSE`.
+- Nothing outside the environment Zed gives the extension may be read or changed.
+  The setup the language server offers in the editor now runs with `project_only`
+  (0.4.1): it does not read the licence files or Sublime Text settings under the home
+  directory, does not read or write the user's Zed settings, and names the extensions
+  to add to `auto_install_extensions` instead. `phppilot setup` in a terminal is
+  unchanged.
+- An extension that only provides a language server carries that in its id: the
+  extension id is `phppilot-lsp` (0.4.1). The language server keeps the name
+  `phppilot`, so `lsp.phppilot` and `languages.*.language_servers` do not change.
+
+Still open, and not something code can settle: the extension has to be tried by hand
+in Zed at the submitted commit, and the pull request and every reply to the
+maintainers have to be written by a person (`AI_POLICY.md` of the registry).

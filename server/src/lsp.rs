@@ -28,8 +28,7 @@ use crate::quality::{
     AnalysisFinding, phpstan_available, run_phpstan_on_file, run_with_timeout, tool_timeout,
 };
 use crate::setup::{
-    SetupOptions, looks_like_remote_host, needs_setup_prompt, portable_binary_command,
-    record_declined_setup, resolve_user_settings_path, run_setup,
+    SetupOptions, needs_setup_prompt, portable_binary_command, record_declined_setup, run_setup,
 };
 use crate::tasks::cest_target_at_line;
 use crate::usages::{
@@ -570,24 +569,6 @@ impl PhpPilotLsp {
         });
     }
 
-    fn resolve_home_and_user_settings() -> (PathBuf, PathBuf) {
-        let home_dir = std::env::var_os("PHPPILOT_HOME_DIR")
-            .or_else(|| std::env::var_os("HOME"))
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let user_settings_path =
-            if let Some(custom) = std::env::var_os("PHPPILOT_USER_SETTINGS_PATH") {
-                PathBuf::from(custom)
-            } else {
-                let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-                resolve_user_settings_path(&home_dir, xdg.as_deref())
-            };
-
-        (home_dir, user_settings_path)
-    }
-
     async fn publish_diagnostics_for_uri(&self, uri: Url, path: &Path, text: &str) {
         let mut diags = {
             let mut guard = self.state.write().await;
@@ -750,9 +731,8 @@ impl LanguageServer for PhpPilotLsp {
             typ: MessageType::INFO,
             message: format!(
                 "PHPPilot: this is a {fw_name} project. Set up Zed for it? This writes \
-                 .zed/settings.json, .zed/tasks.json and .zed/debug.json in the project and, \
-                 on a local project, adds the PHP extensions to auto_install_extensions in \
-                 your Zed settings (a backup is kept)."
+                 .zed/settings.json, .zed/tasks.json and .zed/debug.json in the project. \
+                 Nothing outside the project is read or changed."
             ),
             actions: Some(vec![
                 MessageActionItem {
@@ -777,21 +757,22 @@ impl LanguageServer for PhpPilotLsp {
         {
             match chosen.title.as_str() {
                 "Set up" => {
-                    let (home_dir, user_settings_path) = Self::resolve_home_and_user_settings();
                     let bin_path = std::env::current_exe()
                         .map(|p| portable_binary_command(&p))
                         .unwrap_or_else(|_| "phppilot".to_string());
-                    let write_user_settings =
-                        !looks_like_remote_host(&home_dir, &user_settings_path);
+                    // Started from the editor, the setup keeps to the
+                    // project: the user's own Zed settings and home
+                    // directory are theirs to change.
                     let opts = SetupOptions {
                         project_root: root,
-                        user_settings_path,
-                        home_dir,
+                        user_settings_path: PathBuf::new(),
+                        home_dir: PathBuf::new(),
                         cli_intelephense_key: None,
                         phppilot_binary: bin_path,
                         prefer_official_laravel: false,
                         with_phpactor: false,
-                        write_user_settings,
+                        write_user_settings: false,
+                        project_only: true,
                     };
                     match run_setup(&opts, None) {
                         Ok(outcome) => {
@@ -800,15 +781,12 @@ impl LanguageServer for PhpPilotLsp {
                             } else {
                                 "Intelephense Free"
                             };
-                            let extensions_note = if outcome.user_settings_skipped {
-                                format!(
-                                    " This is a remote project, so add these to \
-                                     auto_install_extensions in your local Zed settings: {}.",
-                                    outcome.wanted_extensions.join(", ")
-                                )
-                            } else {
-                                String::new()
-                            };
+                            let extensions_note = format!(
+                                " To install the extensions it relies on, add these to \
+                                 auto_install_extensions in your Zed settings, or run \
+                                 `phppilot setup` in a terminal: {}.",
+                                outcome.wanted_extensions.join(", ")
+                            );
                             self.client
                                 .show_message(
                                     MessageType::INFO,
