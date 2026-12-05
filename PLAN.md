@@ -157,8 +157,8 @@ servers in the `php` extension.
 |---|---|
 | PHP language server: completion, definition, references, rename, symbols, type definition, implementations | `php` extension: **Intelephense** (Premium when a valid `licenceKey` is provided, automatically falling back to Intelephense Free when missing or invalid) + **Phpactor** (optional / alongside for refactorings and static analyser diagnostics) |
 | Refactorings (extract method, generate constructor/accessors, …) | Phpactor (or Intelephense Premium code actions) |
-| PHPStan / Psalm / Mago / PHP-CS-Fixer / PHPCS diagnostics in the editor | Phpactor, configured through `lsp.phpactor` |
-| Namespace and references updated when a class file moves | Phpactor / Intelephense Premium + Zed's `willRenameFiles` |
+| PHPStan / Psalm / Mago / PHP-CS-Fixer / PHPCS diagnostics in the editor | Phpactor, configured through `lsp.phpactor`. PHPStan also by PHPPilot since 17 |
+| Namespace and references updated when a class file moves | Phpactor + Zed's `willRenameFiles`. Also by PHPPilot since 17 |
 | Symfony service ids and parameters | Phpactor |
 | Xdebug step debugging | `php` extension |
 | Run PHPUnit / Pest for a method, file, or all | `php` extension |
@@ -202,7 +202,7 @@ Zed (on the Mac)                        Server (or local machine)
 │ phppilot extension      │  launches  │ phppilot (native Rust binary)            │
 │ (Rust → WASM, small)    │ ─────────► │   phppilot lsp     language server       │
 │  - downloads the binary │            │   phppilot mcp     MCP server for agents │
-│  - registers LSP + MCP  │            │   phppilot setup   bootstrap (G1)        │
+│  - registers the LSP    │            │   phppilot setup   bootstrap (G1)        │
 └─────────────────────────┘            │ alongside: phpactor, laravel-lsp, ...    │
                                        └──────────────────────────────────────────┘
 ```
@@ -710,3 +710,30 @@ and `test-coverage-highlight-lsp` in `auto_install_extensions`.
 To check in a real Zed before relying on them: whether code lenses and document
 symbols from a second language server are shown, and whether Twig template
 go-to-definition now appears twice (Twiggy also provides it).
+
+## 18. Formatter, Yii2 configuration arrays, Symfony roles and form fields (2026-12-05)
+
+| Feature | Module | Verified on |
+|---|---|---|
+| `textDocument/formatting` through Laravel Pint or PHP-CS-Fixer, host or container; `phppilot setup` writes `languages.PHP.formatter` | `server/src/format.rs`, `formatting` in `server/src/lsp.rs` | a copy of LaravelEcomm with its real Pint, over the LSP protocol |
+| Keys of Yii2 configuration arrays | `server/src/classes.rs`, `resolve_yii2_config` in `server/src/extra.rs` | tests only: no Yii2 application with `vendor/` was at hand |
+| Symfony roles in `is_granted` / `#[IsGranted]`, form fields in `$builder->add()` | `resolve_symfony_role`, `resolve_symfony_form_field` in `server/src/extra.rs` | tests only |
+
+The formatting capability is announced only when the project has a formatter, so a
+project without one keeps whatever server formatted it before.
+
+Not done from the list in 16: Twiggy settings and `test-coverage-highlight-lsp`. Their
+settings were not looked up, and writing guessed keys into a user's settings is worse
+than writing none.
+
+Tests: `server/tests/p10_format_config.rs`.
+
+## 19. Registry submission (2026-12-05)
+
+Two publishing rules of `zed-industries/extensions` changed the extension in 0.4.0:
+
+- New extensions that provide an MCP server are not accepted. The extension no longer
+  declares `[context_servers.phppilot]`; `phppilot setup` writes the server to
+  `context_servers.phppilot` in `.zed/settings.json`, as it already did.
+- The licence has to be in the extension's own directory when the extension lives in
+  a subdirectory: `extension/LICENSE` is a copy of the root `LICENSE`.

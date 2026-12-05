@@ -1,5 +1,6 @@
 use crate::exec::project_command;
 use crate::extra::resolve_at;
+use crate::format::{detect_formatter, format_php, is_formattable};
 use crate::framework::detect::{PhpFramework, detect_php_framework};
 use crate::framework::extra_index::psr4_roots;
 use crate::framework::symfony::{
@@ -321,6 +322,9 @@ pub struct LspOptions {
     /// `"moveClasses": false` leaves the namespace and the references of a
     /// moved class file to another language server.
     pub move_classes: bool,
+    /// `"format": false` leaves formatting to another language server even
+    /// when the project has Pint or PHP-CS-Fixer.
+    pub format: bool,
 }
 
 impl Default for LspOptions {
@@ -328,6 +332,7 @@ impl Default for LspOptions {
         Self {
             phpstan: PhpstanMode::OnOpenAndSave,
             move_classes: true,
+            format: true,
         }
     }
 }
@@ -350,6 +355,9 @@ impl LspOptions {
         }
         if options.get("moveClasses") == Some(&serde_json::Value::Bool(false)) {
             out.move_classes = false;
+        }
+        if options.get("format") == Some(&serde_json::Value::Bool(false)) {
+            out.format = false;
         }
         out
     }
@@ -612,12 +620,17 @@ impl LanguageServer for PhpPilotLsp {
                     .and_then(|f| f.uri.to_file_path().ok())
             });
 
+        let options =
+            LspOptions::from_initialization_options(params.initialization_options.as_ref());
+        // Formatting is offered only where the project has a formatter. Zed
+        // would otherwise ask this server and get nothing where another
+        // server could have formatted the file.
+        let formats = options.format && root_path.as_deref().and_then(detect_formatter).is_some();
         if let Some(root) = root_path {
             let mut guard = self.state.write().await;
             *guard = Some(ProjectIndex::new(root));
         }
-        *self.options.write().await =
-            LspOptions::from_initialization_options(params.initialization_options.as_ref());
+        *self.options.write().await = options;
 
         // Zed asks before it renames or moves a file or directory, and applies
         // the edits it gets back.
@@ -667,6 +680,7 @@ impl LanguageServer for PhpPilotLsp {
                     resolve_provider: Some(false),
                 }),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                document_formatting_provider: formats.then_some(OneOf::Left(true)),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: vec![RUN_CODECEPTION_COMMAND.to_string()],
                     ..Default::default()
@@ -872,6 +886,68 @@ impl LanguageServer for PhpPilotLsp {
         }
         if let Some(path) = path {
             self.schedule_phpstan(uri, path, false).await;
+        }
+    }
+
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        if !self.options.read().await.format {
+            return Ok(None);
+        }
+        let Ok(path) = params.text_document.uri.to_file_path() else {
+            return Ok(None);
+        };
+        let (root, text) = {
+            let guard = self.state.read().await;
+            let Some(index) = guard.as_ref() else {
+                return Ok(None);
+            };
+            let Some(text) = index.get_document_text(&path) else {
+                return Ok(None);
+            };
+            (index.root.clone(), text)
+        };
+        let Some(rel) = path
+            .strip_prefix(&root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .filter(|r| is_formattable(r))
+        else {
+            return Ok(None);
+        };
+        let Some(formatter) = detect_formatter(&root) else {
+            return Ok(None);
+        };
+        let source = text.clone();
+        let result =
+            tokio::task::spawn_blocking(move || format_php(&root, formatter, &rel, &source)).await;
+        match result {
+            Ok(Ok(Some(formatted))) => {
+                let (line, character) = position_at(&text, text.len());
+                Ok(Some(vec![TextEdit {
+                    range: Range {
+                        start: Position {
+                            line: 0,
+                            character: 0,
+                        },
+                        end: Position { line, character },
+                    },
+                    new_text: formatted,
+                }]))
+            }
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(reason)) => {
+                self.client
+                    .log_message(
+                        MessageType::WARNING,
+                        format!(
+                            "PHPPilot: {} did not format the file: {reason}",
+                            formatter.name()
+                        ),
+                    )
+                    .await;
+                Ok(None)
+            }
+            Err(_) => Ok(None),
         }
     }
 

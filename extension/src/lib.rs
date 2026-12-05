@@ -1,8 +1,8 @@
 use std::fs;
-use zed_extension_api::settings::{ContextServerSettings, LspSettings};
+use zed_extension_api::settings::LspSettings;
 use zed_extension_api::{
-    self as zed, Architecture, ContextServerId, DownloadedFileType, GithubReleaseOptions,
-    LanguageServerId, LanguageServerInstallationStatus, Os, Project, Result, Worktree, serde_json,
+    self as zed, Architecture, DownloadedFileType, GithubReleaseOptions, LanguageServerId,
+    LanguageServerInstallationStatus, Os, Result, Worktree, serde_json,
 };
 
 const GITHUB_REPO: &str = "KalimeroMK/zed-phppilot";
@@ -13,7 +13,6 @@ pub struct PhpPilotExtension {
 
 impl PhpPilotExtension {
     pub const LANGUAGE_SERVER_ID: &'static str = "phppilot";
-    pub const CONTEXT_SERVER_ID: &'static str = "phppilot";
     pub const INTELEPHENSE_ID: &'static str = "intelephense";
 
     fn platform_asset_name(
@@ -242,39 +241,6 @@ impl zed::Extension for PhpPilotExtension {
             })));
         }
         Ok(None)
-    }
-
-    fn context_server_command(
-        &mut self,
-        context_server_id: &ContextServerId,
-        project: &Project,
-    ) -> Result<zed::Command> {
-        if context_server_id.as_ref() != Self::CONTEXT_SERVER_ID {
-            return Err(format!("unknown context server: {context_server_id}"));
-        }
-
-        // `context_servers.phppilot.command` in the settings wins, the same
-        // way `lsp.phppilot.binary` does for the language server. A project
-        // has no worktree handle here, so `PATH` cannot be searched.
-        let configured = ContextServerSettings::for_project(Self::CONTEXT_SERVER_ID, project)
-            .ok()
-            .and_then(|s| s.command);
-        if let Some(command) = configured
-            && let Some(path) = command.path
-        {
-            return Ok(zed::Command {
-                command: path,
-                args: command.arguments.unwrap_or_else(|| vec!["mcp".to_string()]),
-                env: command.env.unwrap_or_default().into_iter().collect(),
-            });
-        }
-
-        let binary_path = self.resolve_binary_path(None, None)?;
-        Ok(zed::Command {
-            command: binary_path,
-            args: vec!["mcp".to_string()],
-            env: Default::default(),
-        })
     }
 }
 

@@ -574,6 +574,15 @@ pub fn run_setup(
         ));
     }
 
+    // Format with the project's own formatter instead of Intelephense's.
+    if crate::format::detect_formatter(&options.project_root).is_some() {
+        desired_entries.push((
+            vec!["languages", "PHP", "formatter"],
+            "languages.PHP.formatter".to_string(),
+            json!({"language_server": {"name": "phppilot"}}),
+        ));
+    }
+
     // Phpactor answers file renames itself, and reports PHPStan's findings
     // when the project has PHPStan; PHPPilot doing the same would apply every
     // edit and show every finding twice.

@@ -152,6 +152,61 @@ pub fn class_file(root: &Path, fqcn: &str) -> Option<PathBuf> {
     None
 }
 
+// ── Symfony security roles ───────────────────────────────────────────────────
+
+/// Roles named in the security configuration: `role_hierarchy`,
+/// `access_control` and anywhere else a `ROLE_…` appears in a file named
+/// `security*.yaml` under `config/`. Each role is listed where it first appears.
+pub fn index_symfony_roles(root: &Path) -> Vec<Entry> {
+    let mut roles: Vec<Entry> = Vec::new();
+    for path in project_files(&root.join("config"), &["yaml", "yml"]) {
+        let is_security = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("security"));
+        if !is_security {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (idx, line) in body.lines().enumerate() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(pos) = line[from..].find("ROLE_") {
+                let start = from + pos;
+                let len = line[start..]
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(line.len() - start);
+                from = start + len;
+                let boundary = line[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                let name = &line[start..start + len];
+                if !boundary || name.len() <= 5 || roles.iter().any(|r| r.name == name) {
+                    continue;
+                }
+                let detail = if line.trim_start().starts_with(name) {
+                    "role hierarchy"
+                } else {
+                    "security configuration"
+                };
+                roles.push(Entry {
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                    file: path.clone(),
+                    line: idx as u32,
+                    character: start as u32,
+                });
+            }
+        }
+    }
+    roles
+}
+
 // ── Symfony services ─────────────────────────────────────────────────────────
 
 fn service_config_files(root: &Path) -> Vec<PathBuf> {

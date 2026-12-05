@@ -1,10 +1,10 @@
 # PHPPilot for Zed
 
-Framework intelligence for **Yii2**, **Yii3** and **Symfony** in [Zed](https://zed.dev/): navigation, completion, find references, rename and diagnostics for routes, views, translations, services, Doctrine and ActiveRecord. It also ships an MCP context server for the agent (with a static fallback for **Laravel**), a project bootstrapper, container-aware tasks and Xdebug configurations. Written in Rust.
+Framework intelligence for **Yii2**, **Yii3** and **Symfony** in [Zed](https://zed.dev/): navigation, completion, find references, rename and diagnostics for routes, views, translations, services, Doctrine and ActiveRecord. The `phppilot` binary is also an MCP server for the agent (with a static fallback for **Laravel**), and it brings a project bootstrapper, container-aware tasks and Xdebug configurations. Written in Rust.
 
 Designed for both local development and **Zed Remote Development** (`zed ssh://user@host/path/to/project`), where the UI runs on your Mac and `phppilot` runs directly next to the code on the remote server.
 
-**Status.** Version 0.3.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet and has not been checked in a running Zed; install it as a dev extension (see below).
+**Status.** Version 0.4.0. The server is tested over the LSP and MCP protocols against real applications (symfony/demo, yiisoft/yii2-app-basic, a modular Yii3 app and a modular Laravel app). The extension is not in the Zed registry yet; install it as a dev extension (see below). As a dev extension it was checked in Zed 1.31.0 on macOS (Apple Silicon): the language server starts and the release binary downloads.
 
 ---
 
@@ -68,22 +68,24 @@ PHPPilot does not repeat what the registry already has. `phppilot setup` adds `p
 ### 6. Moving Files and PHPStan in the Editor
 - **Moving or renaming a PHP class file** (or a directory of them) in Zed's project panel updates the `namespace` and the class name in the file, and every `use`, fully qualified name, `Foo::class` and class-name string that refers to it, in PHP, YAML, XML, NEON, Twig and JSON files. A file that used the class without an import because it shared its namespace gets a `use`, and the moved file gets one for each neighbour it left behind. The class comes from the PSR-4 map in `composer.json`; a file outside the map, or one whose `namespace` does not match its directory, is left alone. Namespace-relative names such as `Sub\Foo` are not rewritten.
 - **Moving a Twig template** in a Symfony project updates its name in `render()`, `{% extends %}`, `{% include %}` and the other places the references above cover.
+- **Format with the project's formatter.** When the project has Laravel Pint or PHP-CS-Fixer in `vendor/bin`, PHPPilot formats a PHP buffer with it (Blade files are left alone), on the host or in the container, and `phppilot setup` sets `languages.PHP.formatter` to PHPPilot so Zed's format on save uses it. Neither tool reads standard input, so the buffer is copied to `.phppilot-format/` in the project for the run and removed again; add that directory to `.gitignore` if a crash ever leaves one behind.
 - **PHPStan findings as diagnostics** for the file you open or save, when the project has `phpstan.neon` and `vendor/bin/phpstan`. The run uses the project's configuration and result cache and goes through the container when the host has no `php` (see *Host or container*). One run at a time; a run overtaken by a later save is dropped.
 
-Both are set in `lsp.phppilot.initialization_options`:
+They are set in `lsp.phppilot.initialization_options`:
 
 ```json
 "lsp": {
   "phppilot": {
     "initialization_options": {
       "phpstan": "onSave",
-      "moveClasses": true
+      "moveClasses": true,
+      "format": true
     }
   }
 }
 ```
 
-`phpstan` is `true` (on open and on save, the default), `"onSave"` or `false`. `moveClasses: false` leaves class moves to another language server; Twig template names are still updated. `phppilot setup --with-phpactor` writes `moveClasses: false`, and `phpstan: false` when the project has PHPStan, because Phpactor does both itself.
+`phpstan` is `true` (on open and on save, the default), `"onSave"` or `false`. `moveClasses: false` leaves class moves to another language server; Twig template names are still updated. `format: false` leaves formatting to another server. `phppilot setup --with-phpactor` writes `moveClasses: false`, and `phpstan: false` when the project has PHPStan, because Phpactor does both itself.
 
 ### 7. Names Defined Elsewhere in the Project
 Completion, go to definition and hover for string literals that name something the project defines:
@@ -91,6 +93,9 @@ Completion, go to definition and hover for string literals that name something t
 - **Symfony services**: `'@service.id'` and class names in the YAML config (service keys, `class:` values, autowired classes through the PSR-4 map), and `#[Autowire(service: '…')]` / `#[Autowire(param: '…')]` in PHP.
 - **Doctrine fields**: array keys in `findBy([...])`, `findOneBy([...])` and `count([...])`, `alias.field` in QueryBuilder strings inside a repository, and `mappedBy:` / `inversedBy:`. The entity comes from the repository class, the variable's declared `…Repository` type, or `getRepository(X::class)`.
 - **Yii ActiveRecord** (Yii2 and Yii3): columns in `where`, `andWhere`, `orderBy`, `select`, `findOne`, … on `Model::find()` / `Model::query()` chains, relations in `with` / `joinWith`, and attribute names in the model's `rules()`.
+- **Yii2 configuration arrays**: the keys of an array that configures an object are the public properties of its class, the properties its `setX()` methods define, and those it inherits. The class comes from the array's `'class'` element, from `Foo::widget([...])`, `Foo::begin([...])` or `new Foo([...])`, or from the core component id under `'components'` (`db`, `request`, `user`, `urlManager`, …). Framework classes are found through `vendor/composer/autoload_psr4.php`.
+- **Symfony security roles** in `is_granted('ROLE_…')` (PHP and Twig), `isGranted()`, `denyAccessUnlessGranted()` and `#[IsGranted('ROLE_…')]`, from `config/**/security*.yaml`. A voter attribute such as `'POST_EDIT'` is left alone.
+- **Symfony form fields**: the first argument of `$builder->add('…')` in a form type, from the fields of its `data_class`.
 - **Yii2 RBAC**: `can('…')` and `'roles' => [...]`, from `createPermission()` / `createRole()` calls and `rbac/items.php`.
 - **Yii3 params**: `$params['…']`, from the top-level keys of `config/**/params*.php`.
 
@@ -153,6 +158,18 @@ In a remote project `phppilot` runs on the server, but Zed reads `auto_install_e
 
 The Linux release binaries are statically linked (musl), so they run on hosts with an older glibc.
 
+### Use the MCP server in Zed
+
+The extension registers the language server only: Zed's registry no longer takes extensions that provide an MCP server. `phppilot setup` adds the server to the project instead, as `context_servers.phppilot` in `.zed/settings.json`:
+
+```json
+"context_servers": {
+  "phppilot": { "command": "phppilot", "args": ["mcp"] }
+}
+```
+
+The command is the path of the binary that ran the setup. If that was the copy the extension downloaded, the path changes when the extension updates the binary; run the setup again, or put `phppilot` on `PATH`.
+
 ### Use with Claude Code
 ```bash
 claude mcp add phppilot -- /path/to/phppilot mcp --project /path/to/php-project
@@ -163,7 +180,7 @@ claude mcp add phppilot -- /path/to/phppilot mcp --project /path/to/php-project
 [phppilot]
 submodule = "extensions/phppilot"
 path = "extension"
-version = "0.3.0"
+version = "0.4.0"
 ```
 
 ---

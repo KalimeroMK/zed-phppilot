@@ -6,9 +6,10 @@
 //! cursor: what could be written here (completion), where the current value
 //! is defined (go to definition), and what it is (hover).
 
+use crate::classes::{configurable_properties, resolve_class_name};
 use crate::framework::detect::PhpFramework;
-use crate::framework::extra_index::{Entry, class_file};
-use crate::framework::yii_common::ActiveRecordModelInfo;
+use crate::framework::extra_index::{Entry, class_file, index_symfony_roles};
+use crate::framework::yii_common::{ActiveRecordModelInfo, parse_php_tree};
 use crate::framework::yii3::TextRange;
 use crate::index::ProjectIndex;
 use crate::textutil::{EnclosingCall, Quoted, enclosing_call, line_at, quoted_at, token_at};
@@ -127,6 +128,11 @@ pub fn resolve_at(
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let is_php = ext == "php";
     let is_yaml = matches!(ext, "yaml" | "yml");
+    if ext == "twig" && index.framework == Some(PhpFramework::Symfony) {
+        let q = quoted_at(text, line, character)?;
+        let call = enclosing_call(text, q.open_offset);
+        return resolve_symfony_role(index, text, &q, call.as_ref());
+    }
     if !is_php && !is_yaml {
         return None;
     }
@@ -147,6 +153,14 @@ pub fn resolve_at(
 
     if let Some(found) = resolve_doctrine(index, path, text, &q, call.as_ref(), character) {
         return Some(found);
+    }
+    if index.framework == Some(PhpFramework::Symfony) {
+        if let Some(found) = resolve_symfony_role(index, text, &q, call.as_ref()) {
+            return Some(found);
+        }
+        if let Some(found) = resolve_symfony_form_field(index, text, &q, call.as_ref()) {
+            return Some(found);
+        }
     }
     match index.framework {
         Some(PhpFramework::Yii2) => resolve_yii2(index, path, text, &q, call.as_ref()),
@@ -603,6 +617,10 @@ fn resolve_yii2(
 ) -> Option<Resolution> {
     let before = before_quote(text, q);
 
+    if let Some(found) = resolve_yii2_config(index, path, text, q) {
+        return Some(found);
+    }
+
     // RBAC: `Yii::$app->user->can('updatePost')`, `'roles' => ['admin']`.
     let is_rbac_call = call.is_some_and(|c| {
         matches!(
@@ -678,6 +696,233 @@ fn resolve_yii2(
         &q.prefix,
         q.range.clone(),
         &entries,
+    ))
+}
+
+// ── Symfony security roles and form fields ───────────────────────────────────
+
+/// `is_granted('ROLE_ADMIN')`, `denyAccessUnlessGranted('ROLE_ADMIN')` and
+/// `#[IsGranted('ROLE_ADMIN')]`, in PHP and Twig.
+fn resolve_symfony_role(
+    index: &mut ProjectIndex,
+    text: &str,
+    q: &Quoted,
+    call: Option<&EnclosingCall>,
+) -> Option<Resolution> {
+    let call = call?;
+    if !matches!(
+        call.name.as_str(),
+        "is_granted" | "isGranted" | "IsGranted" | "denyAccessUnlessGranted"
+    ) || !in_key_position(text, q)
+        || call.args_before.contains(',')
+    {
+        return None;
+    }
+    // Only the first argument is the attribute; a voter attribute such as
+    // `'POST_EDIT'` is not a role and is left alone.
+    if !q.value.is_empty() && !"ROLE_".starts_with(&q.value) && !q.value.starts_with("ROLE_") {
+        return None;
+    }
+    let roles = index_symfony_roles(&index.root);
+    if roles.is_empty() {
+        return None;
+    }
+    Some(from_entries(
+        "role",
+        &q.value,
+        &q.prefix,
+        q.range.clone(),
+        &roles,
+    ))
+}
+
+/// `$builder->add('title')` in a form type: a field of its `data_class`.
+fn resolve_symfony_form_field(
+    index: &mut ProjectIndex,
+    text: &str,
+    q: &Quoted,
+    call: Option<&EnclosingCall>,
+) -> Option<Resolution> {
+    let call = call?;
+    if call.name != "add"
+        || call.args_before.contains(',')
+        || !in_key_position(text, q)
+        || !text.contains("AbstractType")
+    {
+        return None;
+    }
+    let entity = text
+        .split("'data_class'")
+        .nth(1)
+        .or_else(|| text.split("\"data_class\"").nth(1))
+        .and_then(|rest| class_constant_in(rest.lines().next().unwrap_or("")))?;
+    let model = model_named(index, &entity)?;
+    let entries = model_field_entries(&model, true, true);
+    Some(from_entries(
+        "form field",
+        &q.value,
+        &q.prefix,
+        q.range.clone(),
+        &entries,
+    ))
+}
+
+// ── Yii2 configuration arrays ────────────────────────────────────────────────
+
+/// The class behind each core application component, for a component that is
+/// configured without a `'class'` key.
+const YII2_CORE_COMPONENTS: &[(&str, &str)] = &[
+    ("db", "yii\\db\\Connection"),
+    ("cache", "yii\\caching\\FileCache"),
+    ("log", "yii\\log\\Dispatcher"),
+    ("mailer", "yii\\swiftmailer\\Mailer"),
+    ("i18n", "yii\\i18n\\I18N"),
+    ("formatter", "yii\\i18n\\Formatter"),
+    ("urlManager", "yii\\web\\UrlManager"),
+    ("view", "yii\\web\\View"),
+    ("assetManager", "yii\\web\\AssetManager"),
+    ("security", "yii\\base\\Security"),
+    ("request", "yii\\web\\Request"),
+    ("response", "yii\\web\\Response"),
+    ("session", "yii\\web\\Session"),
+    ("user", "yii\\web\\User"),
+    ("errorHandler", "yii\\web\\ErrorHandler"),
+];
+
+/// The same ids in a console application.
+const YII2_CONSOLE_COMPONENTS: &[(&str, &str)] = &[
+    ("request", "yii\\console\\Request"),
+    ("response", "yii\\console\\Response"),
+    ("errorHandler", "yii\\console\\ErrorHandler"),
+];
+
+fn string_value<'a>(node: tree_sitter::Node, text: &'a str) -> Option<&'a str> {
+    matches!(node.kind(), "string" | "encapsed_string")
+        .then(|| text[node.byte_range()].trim_matches(['\'', '"']))
+}
+
+/// The key of an array element, when it is a string and the element has one.
+fn element_key<'a>(element: tree_sitter::Node, text: &'a str) -> Option<&'a str> {
+    if element.named_child_count() < 2 {
+        return None;
+    }
+    string_value(element.named_child(0)?, text)
+}
+
+/// The class a value names: `Foo::class`, `'app\\Foo'` or `"app\\\\Foo"`.
+fn class_named_by(value: tree_sitter::Node, text: &str) -> Option<String> {
+    match value.kind() {
+        "class_constant_access_expression" => {
+            let scope = value.named_child(0)?;
+            let member = value.named_child(1)?;
+            (&text[member.byte_range()] == "class")
+                .then(|| resolve_class_name(text, &text[scope.byte_range()]))
+        }
+        "string" | "encapsed_string" => {
+            let name = string_value(value, text)?.replace("\\\\", "\\");
+            (!name.is_empty()).then(|| name.trim_start_matches('\\').to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The class an array configures: its `'class'` element, the widget or object
+/// it is passed to, or the core component it is the configuration of.
+fn configured_class(array: tree_sitter::Node, path: &Path, text: &str) -> Option<String> {
+    let mut cursor = array.walk();
+    for element in array.named_children(&mut cursor) {
+        if element.kind() == "array_element_initializer"
+            && matches!(element_key(element, text), Some("class" | "__class"))
+            && let Some(value) = element.named_child(1)
+        {
+            return class_named_by(value, text);
+        }
+    }
+
+    let holder = array.parent()?;
+    // `Foo::widget([...])`, `Foo::begin([...])`, `new Foo([...])`.
+    if holder.kind() == "argument" {
+        let call = holder.parent()?.parent()?;
+        let class = match call.kind() {
+            "scoped_call_expression" => {
+                let method = call.child_by_field_name("name")?;
+                matches!(&text[method.byte_range()], "widget" | "begin")
+                    .then(|| call.child_by_field_name("scope"))
+                    .flatten()
+            }
+            "object_creation_expression" => call.named_child(0),
+            _ => None,
+        }?;
+        return matches!(class.kind(), "name" | "qualified_name")
+            .then(|| resolve_class_name(text, &text[class.byte_range()]));
+    }
+    // `'components' => ['db' => [...]]`.
+    if holder.kind() == "array_element_initializer" {
+        let id = element_key(holder, text)?;
+        let components = holder.parent()?.parent()?;
+        if components.kind() != "array_element_initializer"
+            || element_key(components, text) != Some("components")
+        {
+            return None;
+        }
+        let console = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("console"));
+        let lookup = |table: &[(&str, &str)]| {
+            table
+                .iter()
+                .find(|(known, _)| *known == id)
+                .map(|(_, class)| class.to_string())
+        };
+        return console
+            .then(|| lookup(YII2_CONSOLE_COMPONENTS))
+            .flatten()
+            .or_else(|| lookup(YII2_CORE_COMPONENTS));
+    }
+    None
+}
+
+/// A key of a configuration array: a property of the configured class.
+fn resolve_yii2_config(
+    index: &mut ProjectIndex,
+    path: &Path,
+    text: &str,
+    q: &Quoted,
+) -> Option<Resolution> {
+    if index.framework != Some(PhpFramework::Yii2) {
+        return None;
+    }
+    let tree = parse_php_tree(text)?;
+    let mut node = tree
+        .root_node()
+        .descendant_for_byte_range(q.open_offset, q.open_offset + 1)?;
+    while !matches!(node.kind(), "string" | "encapsed_string") {
+        node = node.parent()?;
+    }
+    let element = node.parent()?;
+    if element.kind() != "array_element_initializer" || element.named_child(0) != Some(node) {
+        return None;
+    }
+    let array = element.parent()?;
+    if array.kind() != "array_creation_expression" {
+        return None;
+    }
+    // `on click` and `as tracker` attach an event handler and a behavior.
+    if q.value.starts_with("on ") || q.value.starts_with("as ") || q.value == "class" {
+        return None;
+    }
+    let class = configured_class(array, path, text)?;
+    let properties = configurable_properties(&index.root, &class);
+    if properties.is_empty() {
+        return None;
+    }
+    Some(from_entries(
+        "property",
+        &q.value,
+        &q.prefix,
+        q.range.clone(),
+        &properties,
     ))
 }
 
